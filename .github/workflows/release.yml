@@ -1,14 +1,11 @@
 name: Release
 
 on:
-  push:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
     branches: [main]
-    paths:
-      - "Sources/**"
-      - "Resources/**"
-      - "Package.swift"
-      - "Package.resolved"
-      - "scripts/make-app.sh"
+  push:
     tags:
       - "v*"
   workflow_dispatch:
@@ -21,11 +18,50 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
-    runs-on: macos-latest
+  should-release:
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+      sha: ${{ steps.filter.outputs.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 2
+
+      - name: Check whether release-relevant files changed
+        id: filter
+        run: |
+          SHA="${{ github.event.workflow_run.head_sha || github.sha }}"
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+
+          if [[ "${{ github.event_name }}" != "workflow_run" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CHANGED="$(git diff-tree --no-commit-id --name-only -r --root -m --first-parent HEAD)"
+          echo "Changed files:"
+          echo "$CHANGED"
+
+          if echo "$CHANGED" | grep -Eq '^(Sources/|Resources/|Package\.swift$|Package\.resolved$|scripts/make-app\.sh$)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No release-relevant app files changed; skipping release."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  release:
+    needs: should-release
+    if: needs.should-release.outputs.run == 'true'
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.should-release.outputs.sha }}
           fetch-depth: 0
 
       - name: Compute release version and build number
@@ -46,6 +82,10 @@ jobs:
           echo "short_version=${SHORT_VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "Release metadata: tag=${TAG}, version=${SHORT_VERSION}, build=${BUILD_NUMBER}"
+
+      - name: Run unit tests
+        if: github.event_name != 'workflow_run'
+        run: swift test
 
       - name: Build universal BlueFlip.app
         env:
@@ -94,9 +134,10 @@ jobs:
           cat dist/appcast.xml
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ needs.should-release.outputs.sha }}
           name: BlueFlip ${{ steps.meta.outputs.tag }}
           make_latest: true
           generate_release_notes: true
