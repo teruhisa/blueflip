@@ -47,6 +47,9 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "Release metadata: tag=${TAG}, version=${SHORT_VERSION}, build=${BUILD_NUMBER}"
 
+      - name: Run unit tests
+        run: swift test
+
       - name: Build universal BlueFlip.app
         env:
           SPARKLE_PUBLIC_ED_KEY: ${{ vars.SPARKLE_PUBLIC_ED_KEY }}

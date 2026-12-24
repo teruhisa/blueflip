@@ -11,6 +11,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Run unit tests
+        run: swift test
+
       - name: Build release app bundle
         run: ./scripts/make-app.sh
 

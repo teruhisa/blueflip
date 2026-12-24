@@ -21,6 +21,11 @@ let package = Package(
                 .linkedFramework("UserNotifications"),
                 .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"]),
             ]
-        )
+        ),
+        .testTarget(
+            name: "BlueFlipTests",
+            dependencies: ["BlueFlip"],
+            path: "Tests/BlueFlipTests"
+        ),
     ]
 )

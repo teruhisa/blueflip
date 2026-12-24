@@ -13,16 +13,16 @@ struct RememberedDevice: Codable, Identifiable, Hashable {
 enum RememberedStore {
     private static let key = "rememberedDevices"
 
-    static func load() -> [RememberedDevice] {
-        guard let data = UserDefaults.standard.data(forKey: key),
+    static func load(from defaults: UserDefaults = .standard) -> [RememberedDevice] {
+        guard let data = defaults.data(forKey: key),
               let list = try? JSONDecoder().decode([RememberedDevice].self, from: data)
         else { return [] }
         return list
     }
 
-    static func save(_ list: [RememberedDevice]) {
+    static func save(_ list: [RememberedDevice], to defaults: UserDefaults = .standard) {
         if let data = try? JSONEncoder().encode(list) {
-            UserDefaults.standard.set(data, forKey: key)
+            defaults.set(data, forKey: key)
         }
     }
 }
