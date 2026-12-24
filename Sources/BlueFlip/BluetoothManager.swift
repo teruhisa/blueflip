@@ -1,0 +1,368 @@
+import Foundation
+import IOBluetooth
+import UserNotifications
+
+struct DeviceInfo: Identifiable, Hashable {
+    let address: String
+    let name: String
+    let isConnected: Bool
+    let category: DeviceCategory
+    let symbolName: String
+    var isAudioDevice: Bool { category == .audio }
+    var id: String { address }
+}
+
+@MainActor
+final class BluetoothManager: NSObject, ObservableObject {
+    static let shared = BluetoothManager()
+
+    @Published private(set) var paired: [DeviceInfo] = []
+    @Published private(set) var remembered: [RememberedDevice] = RememberedStore.load()
+    @Published private(set) var hiddenAddresses: Set<String> = HiddenDevicesStore.load()
+    @Published private(set) var autoConnectOnWake: Bool
+    @Published private(set) var autoConnectAddresses: Set<String>
+    @Published private(set) var wakeProbing: Set<String> = []
+    @Published private(set) var busy: Set<String> = []
+    @Published private(set) var status: String = ""
+
+    private var timer: Timer?
+    private var connectNote: IOBluetoothUserNotification?
+    private let wakeObserver = WakeObserver()
+    private let wakeAutoConnector = WakeAutoConnector()
+
+    override init() {
+        let prefs = AutoConnectStore.load()
+        self.autoConnectOnWake = prefs.isEnabled
+        self.autoConnectAddresses = prefs.deviceAddresses
+        super.init()
+        refresh()
+        connectNote = IOBluetoothDevice.register(forConnectNotifications: self,
+                                                 selector: #selector(deviceConnected(_:device:)))
+        timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refresh() }
+        }
+    }
+
+    @objc private func deviceConnected(_ note: IOBluetoothUserNotification, device: IOBluetoothDevice) {
+        device.register(forDisconnectNotification: self, selector: #selector(deviceDisconnected(_:device:)))
+        refresh()
+    }
+
+    @objc private func deviceDisconnected(_ note: IOBluetoothUserNotification, device: IOBluetoothDevice) {
+        note.unregister()
+        refresh()
+    }
+
+    // MARK: - State
+
+    func refresh() {
+        let devices = (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice]) ?? []
+        paired = devices.compactMap { d in
+            guard let addr = d.addressString else { return nil }
+            let classification = DeviceCategoryClassifier.classify(BluetoothDeviceDescriptor(device: d))
+            return DeviceInfo(
+                address: addr.lowercased(),
+                name: d.name ?? addr,
+                isConnected: d.isConnected(),
+                category: classification.category,
+                symbolName: classification.symbolName
+            )
+        }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+
+        // Keep remembered names and classification metadata fresh while paired.
+        var changed = false
+        for i in remembered.indices {
+            if let p = paired.first(where: { $0.address == remembered[i].address }) {
+                if p.name != remembered[i].name {
+                    remembered[i].name = p.name
+                    changed = true
+                }
+                if p.category != remembered[i].category {
+                    remembered[i].category = p.category
+                    changed = true
+                }
+                if p.symbolName != remembered[i].symbolName {
+                    remembered[i].symbolName = p.symbolName
+                    changed = true
+                }
+            }
+        }
+        if changed { RememberedStore.save(remembered) }
+    }
+
+    func info(for address: String) -> DeviceInfo? { paired.first { $0.address == address } }
+    func isRemembered(_ address: String) -> Bool { remembered.contains { $0.address == address } }
+    func isAutoConnectEnabled(for address: String) -> Bool { autoConnectAddresses.contains(address) }
+    func isHidden(_ address: String) -> Bool { hiddenAddresses.contains(address) }
+
+    var groupedDevices: [DeviceCategoryGroup] {
+        DeviceCategoryGrouper.mergeAndGroup(
+            paired: paired,
+            remembered: remembered,
+            hiddenAddresses: hiddenAddresses
+        )
+    }
+
+    var hiddenPaired: [DeviceInfo] {
+        let rememberedSet = Set(remembered.map(\.address))
+        return paired.filter { hiddenAddresses.contains($0.address) && !rememberedSet.contains($0.address) }
+    }
+
+    /// True when any switchable or auto-connect device is connected to this Mac
+    /// (falling back to any non-hidden paired device if none are tracked yet).
+    var hasActiveConnection: Bool {
+        let tracked = Set(remembered.map(\.address)).union(autoConnectAddresses)
+        if !tracked.isEmpty {
+            return paired.contains { tracked.contains($0.address) && $0.isConnected }
+        }
+        return paired.contains { !hiddenAddresses.contains($0.address) && $0.isConnected }
+    }
+
+    // MARK: - Hidden devices
+
+    func hideDevice(_ address: String) {
+        guard let addr = normalizeAddress(address) else { return }
+        hiddenAddresses.insert(addr)
+        HiddenDevicesStore.save(hiddenAddresses)
+    }
+
+    func unhideDevice(_ address: String) {
+        guard let addr = normalizeAddress(address) else { return }
+        hiddenAddresses.remove(addr)
+        HiddenDevicesStore.save(hiddenAddresses)
+    }
+
+    func unhideAllDevices() {
+        hiddenAddresses.removeAll()
+        HiddenDevicesStore.save(hiddenAddresses)
+    }
+
+    // MARK: - Auto-connect on wake
+
+    func startWakeMonitoring() {
+        wakeObserver.start(
+            onBecomeActive: { [weak self] in
+                self?.handleSystemWake()
+            },
+            onBecomeInactive: { [weak self] in
+                self?.handleSystemInactive()
+            }
+        )
+    }
+
+    func setAutoConnectOnWake(_ enabled: Bool) {
+        guard autoConnectOnWake != enabled else { return }
+        autoConnectOnWake = enabled
+        saveAutoConnectPreferences()
+        if !enabled {
+            wakeAutoConnector.cancelAll()
+            wakeProbing.removeAll()
+        }
+    }
+
+    func toggleAutoConnect(for address: String) {
+        guard let addr = normalizeAddress(address) else { return }
+        if autoConnectAddresses.contains(addr) {
+            autoConnectAddresses.remove(addr)
+            wakeAutoConnector.cancel(address: addr)
+            wakeProbing.remove(addr)
+        } else {
+            autoConnectAddresses.insert(addr)
+            if !autoConnectOnWake {
+                autoConnectOnWake = true
+            }
+        }
+        saveAutoConnectPreferences()
+    }
+
+    func handleSystemWake() {
+        refresh()
+        guard autoConnectOnWake, !autoConnectAddresses.isEmpty else { return }
+        wakeAutoConnector.triggerWakeProbe(
+            addresses: { [weak self] in
+                guard let self, self.autoConnectOnWake else { return [] }
+                return self.orderedAutoConnectAddresses()
+            },
+            isMacActive: { [weak self] in
+                self?.wakeObserver.isMacActive ?? false
+            },
+            isBusy: { [weak self] addr in
+                self?.busy.contains(addr) ?? false
+            },
+            onProbingChanged: { [weak self] probing in
+                self?.wakeProbing = probing
+            },
+            onConnected: { [weak self] addr, fallbackName in
+                guard let self else { return }
+                self.refresh()
+                let resolvedName = self.info(for: addr)?.name
+                    ?? self.remembered.first { $0.address == addr }?.name
+                    ?? fallbackName
+                self.setStatus("Auto-connected \(resolvedName)", notify: true)
+            }
+        )
+    }
+
+    func handleSystemInactive() {
+        wakeAutoConnector.cancelAll()
+        wakeProbing.removeAll()
+    }
+
+    private func orderedAutoConnectAddresses() -> [String] {
+        autoConnectAddresses.sorted { lhs, rhs in
+            let lhsAudio = info(for: lhs)?.isAudioDevice ?? false
+            let rhsAudio = info(for: rhs)?.isAudioDevice ?? false
+            if lhsAudio != rhsAudio { return lhsAudio }
+            let lhsName = info(for: lhs)?.name ?? remembered.first { $0.address == lhs }?.name ?? lhs
+            let rhsName = info(for: rhs)?.name ?? remembered.first { $0.address == rhs }?.name ?? rhs
+            return lhsName.localizedCaseInsensitiveCompare(rhsName) == .orderedAscending
+        }
+    }
+
+    private func saveAutoConnectPreferences() {
+        AutoConnectStore.save(AutoConnectPreferences(
+            isEnabled: autoConnectOnWake,
+            deviceAddresses: autoConnectAddresses
+        ))
+    }
+
+    // MARK: - Remembered list
+
+    func remember(address: String, name: String) {
+        guard let addr = normalizeAddress(address), !isRemembered(addr) else { return }
+        let live = info(for: addr)
+        remembered.append(RememberedDevice(
+            address: addr,
+            name: name.isEmpty ? addr : name,
+            category: live?.category,
+            symbolName: live?.symbolName
+        ))
+        RememberedStore.save(remembered)
+        if hiddenAddresses.remove(addr) != nil {
+            HiddenDevicesStore.save(hiddenAddresses)
+        }
+    }
+
+    func forget(_ address: String) {
+        remembered.removeAll { $0.address == address }
+        RememberedStore.save(remembered)
+    }
+
+    // MARK: - Actions
+
+    func connect(_ address: String) {
+        run(address, "Connecting") { [self] device in
+            let r = await ConnectionWaiter.open(device, timeout: 10)
+            if r != kIOReturnSuccess { throw BTError("Could not connect (\(hex(r)))") }
+            return "Connected \(name(device))"
+        }
+    }
+
+    func disconnect(_ address: String) {
+        run(address, "Disconnecting") { [self] device in
+            let r = device.closeConnection()
+            if r != kIOReturnSuccess { throw BTError("Could not disconnect (\(hex(r)))") }
+            return "Disconnected \(name(device))"
+        }
+    }
+
+    /// Disconnect and unpair so another Mac can pair the device.
+    func release(_ address: String) {
+        run(address, "Releasing") { [self] device in
+            if device.isConnected() { device.closeConnection() }
+            if device.isPaired() { try unpair(device) }
+            try? await Task.sleep(for: .milliseconds(500))
+            return "Released \(name(device)) — grab it on the other Mac"
+        }
+    }
+
+    /// Take the device over on this Mac: reconnect if the bond is still valid, otherwise (re)pair.
+    func grab(_ address: String) {
+        run(address, "Grabbing") { [self] device in
+            if device.isConnected() { return "\(name(device)) is already connected" }
+
+            if device.isPaired() {
+                if await ConnectionWaiter.open(device, timeout: 6) == kIOReturnSuccess {
+                    return "Connected \(name(device))"
+                }
+                // Bond is probably stale (another Mac paired it since). Start over.
+                try unpair(device)
+                try? await Task.sleep(for: .seconds(1))
+            }
+
+            let deadline = Date().addingTimeInterval(25)
+            var last: IOReturn = ioReturnTimeout
+            while Date() < deadline {
+                last = await PairingSession.pair(device, timeout: 12)
+                if last == kIOReturnSuccess {
+                    if await ConnectionWaiter.open(device, timeout: 8) == kIOReturnSuccess || device.isConnected() {
+                        return "Grabbed \(name(device))"
+                    }
+                }
+                try? await Task.sleep(for: .seconds(2))
+            }
+            throw BTError("Could not pair \(name(device)) (\(hex(last))). Release it on the other Mac, or switch it off and on, then try again.")
+        }
+    }
+
+    /// Hotkey targets: the first remembered device.
+    func grabPrimary() {
+        guard let d = remembered.first else { setStatus("No remembered device to grab", notify: true); return }
+        grab(d.address)
+    }
+
+    func releasePrimary() {
+        guard let d = remembered.first else { setStatus("No remembered device to release", notify: true); return }
+        release(d.address)
+    }
+
+    // MARK: - Helpers
+
+    private func run(_ address: String, _ verb: String,
+                     _ work: @escaping @MainActor (IOBluetoothDevice) async throws -> String) {
+        guard !busy.contains(address) else { return }
+        wakeAutoConnector.cancel(address: address)
+        wakeProbing.remove(address)
+        guard let device = IOBluetoothDevice(addressString: address) else {
+            setStatus("Unknown device \(address)", notify: true); return
+        }
+        busy.insert(address)
+        setStatus("\(verb) \(name(device))…", notify: false)
+        Task { @MainActor in
+            defer { busy.remove(address); refresh() }
+            do { setStatus(try await work(device), notify: true) }
+            catch { setStatus("\(error)", notify: true) }
+        }
+    }
+
+    private func unpair(_ device: IOBluetoothDevice) throws {
+        // Private API (same call blueutil --unpair uses). Guarded in case Apple removes it.
+        let sel = Selector(("remove"))
+        guard device.responds(to: sel) else {
+            throw BTError("This macOS version doesn't support unpairing from apps; remove the device in System Settings")
+        }
+        device.perform(sel)
+    }
+
+    private func name(_ device: IOBluetoothDevice) -> String {
+        device.name ?? remembered.first { $0.address == device.addressString?.lowercased() }?.name
+            ?? device.addressString ?? "device"
+    }
+
+    private func hex(_ r: IOReturn) -> String { String(format: "0x%08X", UInt32(bitPattern: r)) }
+
+    private func setStatus(_ text: String, notify: Bool) {
+        status = text
+        guard notify, Bundle.main.bundleIdentifier != nil else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "BlueFlip"
+        content.body = text
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+    }
+}
+
+struct BTError: Error, CustomStringConvertible {
+    let description: String
+    init(_ d: String) { description = d }
+}

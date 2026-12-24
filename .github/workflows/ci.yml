@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build release app bundle
+        run: ./scripts/make-app.sh
+
+      - name: Verify app bundle, Sparkle linkage, and code signature
+        run: |
+          test -x build/BlueFlip.app/Contents/MacOS/BlueFlip
+          test -f build/BlueFlip.app/Contents/Info.plist
+          test -f build/BlueFlip.app/Contents/Resources/AppIcon.icns
+          test -d build/BlueFlip.app/Contents/Frameworks/Sparkle.framework
+          otool -l build/BlueFlip.app/Contents/MacOS/BlueFlip | grep -q "@executable_path/../Frameworks"
+          codesign --verify --deep --strict build/BlueFlip.app
