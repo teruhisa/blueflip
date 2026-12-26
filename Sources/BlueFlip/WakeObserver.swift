@@ -13,18 +13,28 @@ protocol MacActivityChecking: AnyObject {
 
 @MainActor
 final class SystemMacActivityChecker: MacActivityChecking {
+    private let sessionDictionaryProvider: () -> [String: Any]?
+
+    init(
+        sessionDictionaryProvider: @escaping () -> [String: Any]? = {
+            CGSessionCopyCurrentDictionary() as? [String: Any]
+        }
+    ) {
+        self.sessionDictionaryProvider = sessionDictionaryProvider
+    }
+
     var isScreenLocked: Bool {
-        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
-            return false
+        guard let dict = sessionDictionaryProvider() else {
+            return true
         }
         return (dict["CGSSessionScreenIsLocked"] as? Bool) ?? false
     }
 
     var isOnConsoleSession: Bool {
-        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
-            return true
+        guard let dict = sessionDictionaryProvider() else {
+            return false
         }
-        return (dict[kCGSessionOnConsoleKey as String] as? Bool) ?? true
+        return (dict[kCGSessionOnConsoleKey as String] as? Bool) ?? false
     }
 
     var hasAwakeDisplay: Bool {
@@ -91,20 +101,22 @@ final class WakeObserver {
     ) {
         stop()
 
-        // Active triggers: display wake, console session activation, and screen unlock.
-        workspaceTokens.append(
-            workspaceCenter.addObserver(
-                forName: NSWorkspace.screensDidWakeNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.isSleeping = false
-                    self.triggerIfActive(trustUnlocked: false, onBecomeActive: onBecomeActive)
+        // Active triggers: system/display wake, console session activation, and screen unlock.
+        let wakeNames: [Notification.Name] = [
+            NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.didWakeNotification,
+        ]
+        for name in wakeNames {
+            workspaceTokens.append(
+                workspaceCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.isSleeping = false
+                        self.triggerIfActive(trustUnlocked: false, onBecomeActive: onBecomeActive)
+                    }
                 }
-            }
-        )
+            )
+        }
 
         workspaceTokens.append(
             workspaceCenter.addObserver(
@@ -135,7 +147,7 @@ final class WakeObserver {
             }
         )
 
-        // Inactive transitions: immediately cancel any in-flight wake probes.
+        // Inactive transitions: immediately cancel any in-flight wake probes and clear debounce.
         let sleepNames: [Notification.Name] = [
             NSWorkspace.willSleepNotification,
             NSWorkspace.screensDidSleepNotification,
@@ -146,6 +158,7 @@ final class WakeObserver {
                     MainActor.assumeIsolated {
                         guard let self else { return }
                         self.isSleeping = true
+                        self.lastTrigger = nil
                         onBecomeInactive()
                     }
                 }
@@ -161,6 +174,7 @@ final class WakeObserver {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.isSessionResigned = true
+                    self.lastTrigger = nil
                     onBecomeInactive()
                 }
             }
@@ -175,6 +189,7 @@ final class WakeObserver {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.isLockedByEvent = true
+                    self.lastTrigger = nil
                     onBecomeInactive()
                 }
             }

@@ -133,4 +133,144 @@ final class WakeObserverTests: XCTestCase {
         workspace.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
         XCTAssertEqual(activeCount, 2)
     }
+
+    func testWillSleepThenDidWakeClearsSleepingAndTriggersActive() {
+        let workspace = NotificationCenter()
+        let distributed = NotificationCenter()
+        let checker = MockMacActivityChecker()
+        var activeCount = 0
+        var inactiveCount = 0
+
+        let observer = WakeObserver(
+            workspaceCenter: workspace,
+            distributedCenter: distributed,
+            activityChecker: checker
+        )
+        observer.start(
+            onBecomeActive: { activeCount += 1 },
+            onBecomeInactive: { inactiveCount += 1 }
+        )
+        defer { observer.stop() }
+
+        workspace.post(name: NSWorkspace.willSleepNotification, object: nil)
+        XCTAssertFalse(observer.isMacActive)
+        XCTAssertEqual(inactiveCount, 1)
+
+        // Real wake where only didWakeNotification fires (without screensDidWakeNotification).
+        workspace.post(name: NSWorkspace.didWakeNotification, object: nil)
+        XCTAssertTrue(observer.isMacActive)
+        XCTAssertEqual(activeCount, 1)
+    }
+
+    func testWillSleepThenDarkWakeClearsSleepingWithoutTriggeringActive() {
+        let workspace = NotificationCenter()
+        let distributed = NotificationCenter()
+        let checker = MockMacActivityChecker()
+        var activeCount = 0
+
+        let observer = WakeObserver(
+            workspaceCenter: workspace,
+            distributedCenter: distributed,
+            activityChecker: checker
+        )
+        observer.start(onBecomeActive: { activeCount += 1 })
+        defer { observer.stop() }
+
+        workspace.post(name: NSWorkspace.willSleepNotification, object: nil)
+        XCTAssertFalse(observer.isMacActive)
+
+        // Dark Wake: system wakes while display remains asleep.
+        checker.hasAwakeDisplay = false
+        workspace.post(name: NSWorkspace.didWakeNotification, object: nil)
+        XCTAssertEqual(activeCount, 0)
+        XCTAssertFalse(observer.isMacActive)
+
+        // Confirm isSleeping was cleared (not stuck true): once display is awake, isMacActive is true.
+        checker.hasAwakeDisplay = true
+        XCTAssertTrue(observer.isMacActive)
+    }
+
+    func testRapidInactiveTransitionsResetDebounceWhileDuplicateActiveEventsRemainDebounced() {
+        let workspace = NotificationCenter()
+        let distributed = NotificationCenter()
+        let checker = MockMacActivityChecker()
+        var currentTime = Date(timeIntervalSince1970: 2_000)
+        var activeCount = 0
+        var inactiveCount = 0
+
+        let observer = WakeObserver(
+            workspaceCenter: workspace,
+            distributedCenter: distributed,
+            activityChecker: checker,
+            debounceInterval: 5,
+            now: { currentTime }
+        )
+        observer.start(
+            onBecomeActive: { activeCount += 1 },
+            onBecomeInactive: { inactiveCount += 1 }
+        )
+        defer { observer.stop() }
+
+        // Initial unlock triggers active.
+        distributed.post(name: WakeObserver.screenUnlockedNotification, object: nil)
+        XCTAssertEqual(activeCount, 1)
+
+        // Duplicate active event without an inactive transition stays debounced.
+        currentTime = currentTime.addingTimeInterval(1)
+        workspace.post(name: NSWorkspace.didWakeNotification, object: nil)
+        XCTAssertEqual(activeCount, 1)
+
+        // Quick lock -> re-unlock within debounceInterval must trigger a second time.
+        currentTime = currentTime.addingTimeInterval(1)
+        distributed.post(name: WakeObserver.screenLockedNotification, object: nil)
+        XCTAssertEqual(inactiveCount, 1)
+
+        currentTime = currentTime.addingTimeInterval(1)
+        distributed.post(name: WakeObserver.screenUnlockedNotification, object: nil)
+        XCTAssertEqual(activeCount, 2)
+
+        // Quick sleep -> didWake within debounceInterval also resets debounce.
+        currentTime = currentTime.addingTimeInterval(1)
+        workspace.post(name: NSWorkspace.willSleepNotification, object: nil)
+        XCTAssertEqual(inactiveCount, 2)
+
+        currentTime = currentTime.addingTimeInterval(1)
+        workspace.post(name: NSWorkspace.didWakeNotification, object: nil)
+        XCTAssertEqual(activeCount, 3)
+
+        // Quick session resign -> becomeActive within debounceInterval also resets debounce.
+        currentTime = currentTime.addingTimeInterval(1)
+        workspace.post(name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        XCTAssertEqual(inactiveCount, 3)
+
+        currentTime = currentTime.addingTimeInterval(1)
+        workspace.post(name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+        XCTAssertEqual(activeCount, 4)
+
+        // Immediate duplicate active event right after remains debounced.
+        currentTime = currentTime.addingTimeInterval(1)
+        workspace.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        XCTAssertEqual(activeCount, 4)
+    }
+
+    func testSystemMacActivityCheckerFailsClosedOnNilSessionDictionary() {
+        let nilSessionChecker = SystemMacActivityChecker(sessionDictionaryProvider: { nil })
+        XCTAssertTrue(nilSessionChecker.isScreenLocked)
+        XCTAssertFalse(nilSessionChecker.isOnConsoleSession)
+
+        let activeUnlockedChecker = SystemMacActivityChecker(sessionDictionaryProvider: {
+            [kCGSessionOnConsoleKey as String: true]
+        })
+        XCTAssertFalse(activeUnlockedChecker.isScreenLocked)
+        XCTAssertTrue(activeUnlockedChecker.isOnConsoleSession)
+
+        let lockedOffConsoleChecker = SystemMacActivityChecker(sessionDictionaryProvider: {
+            [
+                "CGSSessionScreenIsLocked": true,
+                kCGSessionOnConsoleKey as String: false,
+            ]
+        })
+        XCTAssertTrue(lockedOffConsoleChecker.isScreenLocked)
+        XCTAssertFalse(lockedOffConsoleChecker.isOnConsoleSession)
+    }
 }
