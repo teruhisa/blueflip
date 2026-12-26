@@ -1,0 +1,373 @@
+import Foundation
+import IOBluetooth
+import XCTest
+@testable import BlueFlip
+
+@MainActor
+private final class MockBluetoothPowerChecker: BluetoothPowerChecking {
+    var isBluetoothPoweredOn: Bool
+
+    init(isBluetoothPoweredOn: Bool) {
+        self.isBluetoothPoweredOn = isBluetoothPoweredOn
+    }
+}
+
+@MainActor
+private final class MockBluetoothDeviceController: BluetoothDeviceControlling {
+    let addressString: String?
+    let name: String?
+    var connected: Bool
+    var paired: Bool
+
+    private(set) var openCalls: [TimeInterval] = []
+    private(set) var closeCallCount = 0
+    private(set) var pairCalls: [TimeInterval] = []
+    private(set) var unpairCallCount = 0
+
+    var openHandler: ((Int) async -> IOReturn)?
+    var closeHandler: (() -> IOReturn)?
+    var pairHandler: ((Int) async -> IOReturn)?
+    var unpairHandler: (() throws -> Void)?
+
+    init(
+        address: String,
+        name: String? = "Keychron K2",
+        connected: Bool = false,
+        paired: Bool = true
+    ) {
+        self.addressString = address
+        self.name = name
+        self.connected = connected
+        self.paired = paired
+    }
+
+    func isConnected() -> Bool { connected }
+    func isPaired() -> Bool { paired }
+
+    func openConnection(timeout: TimeInterval) async -> IOReturn {
+        openCalls.append(timeout)
+        if let openHandler {
+            return await openHandler(openCalls.count)
+        }
+        return ioReturnTimeout
+    }
+
+    @discardableResult
+    func closeConnection() -> IOReturn {
+        closeCallCount += 1
+        if let closeHandler {
+            return closeHandler()
+        }
+        connected = false
+        return kIOReturnSuccess
+    }
+
+    func pair(timeout: TimeInterval) async -> IOReturn {
+        pairCalls.append(timeout)
+        if let pairHandler {
+            return await pairHandler(pairCalls.count)
+        }
+        return ioReturnTimeout
+    }
+
+    func unpair() throws {
+        unpairCallCount += 1
+        if let unpairHandler {
+            try unpairHandler()
+        }
+        paired = false
+    }
+}
+
+@MainActor
+final class BluetoothOperationGuardTests: XCTestCase {
+    private let sampleAddress = "aa-bb-cc-dd-ee-ff"
+
+    func testOperationGuardPureDecisions() {
+        XCTAssertEqual(
+            BluetoothOperationGuard.preflightError(isBluetoothPoweredOn: false),
+            "Bluetooth is turned off. Turn on Bluetooth to connect or switch devices."
+        )
+        XCTAssertNil(BluetoothOperationGuard.preflightError(isBluetoothPoweredOn: true))
+        XCTAssertFalse(BluetoothOperationGuard.canUnpairAfterFailedReconnect(isBluetoothPoweredOn: false))
+        XCTAssertTrue(BluetoothOperationGuard.canUnpairAfterFailedReconnect(isBluetoothPoweredOn: true))
+    }
+
+    func testConnectFailsFastWhenBluetoothIsOff() {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: false)
+        let device = MockBluetoothDeviceController(address: sampleAddress, connected: false, paired: true)
+        var lookupCount = 0
+        var notifications: [(String, Bool)] = []
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in
+                lookupCount += 1
+                return device
+            },
+            onStatusChange: { text, notify in
+                notifications.append((text, notify))
+            }
+        )
+
+        manager.connect(sampleAddress)
+
+        XCTAssertFalse(manager.isBluetoothPoweredOn)
+        XCTAssertTrue(manager.busy.isEmpty)
+        XCTAssertEqual(lookupCount, 0)
+        XCTAssertTrue(device.openCalls.isEmpty)
+        XCTAssertEqual(device.unpairCallCount, 0)
+        XCTAssertEqual(
+            manager.status,
+            "Bluetooth is turned off. Turn on Bluetooth to connect or switch devices."
+        )
+        XCTAssertEqual(notifications.count, 1)
+        XCTAssertEqual(notifications[0].0, manager.status)
+        XCTAssertTrue(notifications[0].1)
+    }
+
+    func testDisconnectFailsFastWhenBluetoothIsOff() {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: false)
+        let device = MockBluetoothDeviceController(address: sampleAddress, connected: true, paired: true)
+        var lookupCount = 0
+        var notifications: [(String, Bool)] = []
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in
+                lookupCount += 1
+                return device
+            },
+            onStatusChange: { text, notify in
+                notifications.append((text, notify))
+            }
+        )
+
+        manager.disconnect(sampleAddress)
+
+        XCTAssertTrue(manager.busy.isEmpty)
+        XCTAssertEqual(lookupCount, 0)
+        XCTAssertEqual(device.closeCallCount, 0)
+        XCTAssertEqual(device.unpairCallCount, 0)
+        XCTAssertEqual(
+            manager.status,
+            "Bluetooth is turned off. Turn on Bluetooth to connect or switch devices."
+        )
+        XCTAssertEqual(notifications.last?.1, true)
+    }
+
+    func testReleaseFailsFastWhenBluetoothIsOffWithoutUnpairing() {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: false)
+        let device = MockBluetoothDeviceController(address: sampleAddress, connected: true, paired: true)
+        var lookupCount = 0
+        var notifications: [(String, Bool)] = []
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in
+                lookupCount += 1
+                return device
+            },
+            onStatusChange: { text, notify in
+                notifications.append((text, notify))
+            }
+        )
+
+        manager.release(sampleAddress)
+
+        XCTAssertTrue(manager.busy.isEmpty)
+        XCTAssertEqual(lookupCount, 0)
+        XCTAssertEqual(device.closeCallCount, 0)
+        XCTAssertEqual(device.unpairCallCount, 0)
+        XCTAssertTrue(device.paired)
+        XCTAssertEqual(
+            manager.status,
+            "Bluetooth is turned off. Turn on Bluetooth to connect or switch devices."
+        )
+        XCTAssertEqual(notifications.last?.1, true)
+    }
+
+    func testGrabFailsFastWhenBluetoothIsOffWithoutUnpairing() {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: false)
+        let device = MockBluetoothDeviceController(address: sampleAddress, connected: false, paired: true)
+        var lookupCount = 0
+        var notifications: [(String, Bool)] = []
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in
+                lookupCount += 1
+                return device
+            },
+            onStatusChange: { text, notify in
+                notifications.append((text, notify))
+            }
+        )
+
+        manager.grab(sampleAddress)
+
+        XCTAssertTrue(manager.busy.isEmpty)
+        XCTAssertEqual(lookupCount, 0)
+        XCTAssertTrue(device.openCalls.isEmpty)
+        XCTAssertEqual(device.unpairCallCount, 0)
+        XCTAssertTrue(device.pairCalls.isEmpty)
+        XCTAssertTrue(device.paired)
+        XCTAssertEqual(
+            manager.status,
+            "Bluetooth is turned off. Turn on Bluetooth to connect or switch devices."
+        )
+        XCTAssertEqual(notifications.last?.1, true)
+    }
+
+    func testGrabPrimaryAndReleasePrimaryFailFastWhenBluetoothIsOff() {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: false)
+        let device = MockBluetoothDeviceController(address: sampleAddress, connected: false, paired: true)
+        var lookupCount = 0
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in
+                lookupCount += 1
+                return device
+            },
+            remembered: [RememberedDevice(address: sampleAddress, name: "Keychron K2")]
+        )
+
+        manager.grabPrimary()
+        XCTAssertTrue(manager.busy.isEmpty)
+        XCTAssertEqual(lookupCount, 0)
+        XCTAssertEqual(device.unpairCallCount, 0)
+        XCTAssertEqual(
+            manager.status,
+            "Bluetooth is turned off. Turn on Bluetooth to connect or switch devices."
+        )
+
+        manager.releasePrimary()
+        XCTAssertTrue(manager.busy.isEmpty)
+        XCTAssertEqual(lookupCount, 0)
+        XCTAssertEqual(device.unpairCallCount, 0)
+        XCTAssertEqual(
+            manager.status,
+            "Bluetooth is turned off. Turn on Bluetooth to connect or switch devices."
+        )
+    }
+
+    func testGrabDoesNotUnpairWhenBluetoothTurnsOffDuringReconnectAttempt() async {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let device = MockBluetoothDeviceController(address: sampleAddress, connected: false, paired: true)
+        device.openHandler = { _ in
+            // Simulate radio powering off while openConnection is in flight.
+            power.isBluetoothPoweredOn = false
+            return ioReturnTimeout
+        }
+
+        let finishedExp = expectation(description: "grab finishes with radio-off error")
+        var finalNotification: (String, Bool)?
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in device },
+            onStatusChange: { text, notify in
+                if notify {
+                    finalNotification = (text, notify)
+                    finishedExp.fulfill()
+                }
+            }
+        )
+
+        manager.grab(sampleAddress)
+
+        await fulfillment(of: [finishedExp], timeout: 2.0)
+
+        XCTAssertEqual(device.openCalls.count, 1)
+        XCTAssertEqual(device.unpairCallCount, 0)
+        XCTAssertTrue(device.pairCalls.isEmpty)
+        XCTAssertTrue(device.paired)
+        XCTAssertTrue(manager.busy.isEmpty)
+        XCTAssertEqual(
+            finalNotification?.0,
+            "Bluetooth is turned off. Turn on Bluetooth and try again."
+        )
+        XCTAssertEqual(finalNotification?.1, true)
+        XCTAssertEqual(
+            manager.status,
+            "Bluetooth is turned off. Turn on Bluetooth and try again."
+        )
+    }
+
+    func testGrabUnpairsAndRepairsWhenBluetoothRemainsOnAndReconnectFails() async {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let device = MockBluetoothDeviceController(address: sampleAddress, connected: false, paired: true)
+        device.openHandler = { attempt in
+            if attempt == 1 {
+                return ioReturnTimeout
+            }
+            device.connected = true
+            return kIOReturnSuccess
+        }
+        device.pairHandler = { _ in
+            device.paired = true
+            return kIOReturnSuccess
+        }
+
+        let finishedExp = expectation(description: "grab completes pairing when Bluetooth stays on")
+        var finalStatus: String?
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in device },
+            onStatusChange: { text, notify in
+                if notify {
+                    finalStatus = text
+                    finishedExp.fulfill()
+                }
+            }
+        )
+
+        manager.grab(sampleAddress)
+
+        await fulfillment(of: [finishedExp], timeout: 2.0)
+
+        XCTAssertEqual(device.openCalls.count, 2)
+        XCTAssertEqual(device.unpairCallCount, 1)
+        XCTAssertEqual(device.pairCalls.count, 1)
+        XCTAssertTrue(manager.busy.isEmpty)
+        XCTAssertEqual(finalStatus, "Grabbed Keychron K2")
+    }
+
+    func testGrabStopsPairingLoopWhenBluetoothTurnsOffAfterUnpair() async {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let device = MockBluetoothDeviceController(address: sampleAddress, connected: false, paired: true)
+        device.openHandler = { _ in ioReturnTimeout }
+        device.unpairHandler = {
+            power.isBluetoothPoweredOn = false
+        }
+
+        let finishedExp = expectation(description: "grab aborts pairing loop when radio turns off")
+        var finalStatus: String?
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in device },
+            pairDeadline: 25,
+            onStatusChange: { text, notify in
+                if notify {
+                    finalStatus = text
+                    finishedExp.fulfill()
+                }
+            }
+        )
+
+        manager.grab(sampleAddress)
+
+        await fulfillment(of: [finishedExp], timeout: 2.0)
+
+        XCTAssertEqual(device.unpairCallCount, 1)
+        XCTAssertTrue(device.pairCalls.isEmpty)
+        XCTAssertTrue(manager.busy.isEmpty)
+        XCTAssertEqual(
+            finalStatus,
+            "Bluetooth is turned off. Turn on Bluetooth and try again."
+        )
+    }
+}

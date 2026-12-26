@@ -12,13 +12,92 @@ struct DeviceInfo: Identifiable, Hashable {
     var id: String { address }
 }
 
+/// Abstracts Bluetooth host radio power state so operation guards are testable without hardware.
+@MainActor
+protocol BluetoothPowerChecking {
+    var isBluetoothPoweredOn: Bool { get }
+}
+
+@MainActor
+struct IOBluetoothPowerChecker: BluetoothPowerChecking {
+    var isBluetoothPoweredOn: Bool {
+        guard let controller = IOBluetoothHostController.default() else { return false }
+        return controller.powerState == kBluetoothHCIPowerStateON
+    }
+}
+
+/// Pure decision helper for guarding Bluetooth operations against a powered-off host radio.
+enum BluetoothOperationGuard {
+    static let radioOffBeforeActionMessage =
+        "Bluetooth is turned off. Turn on Bluetooth to connect or switch devices."
+    static let radioOffMidAttemptMessage =
+        "Bluetooth is turned off. Turn on Bluetooth and try again."
+
+    static func preflightError(isBluetoothPoweredOn: Bool) -> String? {
+        isBluetoothPoweredOn ? nil : radioOffBeforeActionMessage
+    }
+
+    static func canUnpairAfterFailedReconnect(isBluetoothPoweredOn: Bool) -> Bool {
+        isBluetoothPoweredOn
+    }
+}
+
+/// Minimal device control surface so BluetoothManager actions can be unit tested without hardware.
+@MainActor
+protocol BluetoothDeviceControlling: AnyObject {
+    var addressString: String? { get }
+    var name: String? { get }
+    func isConnected() -> Bool
+    func isPaired() -> Bool
+    func openConnection(timeout: TimeInterval) async -> IOReturn
+    @discardableResult func closeConnection() -> IOReturn
+    func pair(timeout: TimeInterval) async -> IOReturn
+    func unpair() throws
+}
+
+@MainActor
+final class IOBluetoothDeviceController: BluetoothDeviceControlling {
+    private let device: IOBluetoothDevice
+
+    init(device: IOBluetoothDevice) {
+        self.device = device
+    }
+
+    var addressString: String? { device.addressString }
+    var name: String? { device.name }
+    func isConnected() -> Bool { device.isConnected() }
+    func isPaired() -> Bool { device.isPaired() }
+
+    func openConnection(timeout: TimeInterval) async -> IOReturn {
+        await ConnectionWaiter.open(device, timeout: timeout)
+    }
+
+    @discardableResult
+    func closeConnection() -> IOReturn {
+        device.closeConnection()
+    }
+
+    func pair(timeout: TimeInterval) async -> IOReturn {
+        await PairingSession.pair(device, timeout: timeout)
+    }
+
+    func unpair() throws {
+        // Private API (same call blueutil --unpair uses). Guarded in case Apple removes it.
+        let sel = Selector(("remove"))
+        guard device.responds(to: sel) else {
+            throw BTError("This macOS version doesn't support unpairing from apps; remove the device in System Settings")
+        }
+        device.perform(sel)
+    }
+}
+
 @MainActor
 final class BluetoothManager: NSObject, ObservableObject {
     static let shared = BluetoothManager()
 
     @Published private(set) var paired: [DeviceInfo] = []
-    @Published private(set) var remembered: [RememberedDevice] = RememberedStore.load()
-    @Published private(set) var hiddenAddresses: Set<String> = HiddenDevicesStore.load()
+    @Published private(set) var remembered: [RememberedDevice]
+    @Published private(set) var hiddenAddresses: Set<String>
     @Published private(set) var autoConnectOnWake: Bool
     @Published private(set) var autoConnectAddresses: Set<String>
     @Published private(set) var wakeProbing: Set<String> = []
@@ -29,11 +108,33 @@ final class BluetoothManager: NSObject, ObservableObject {
     private var connectNote: IOBluetoothUserNotification?
     private let wakeObserver = WakeObserver()
     private let wakeAutoConnector = WakeAutoConnector()
+    private let powerChecker: BluetoothPowerChecking
+    private let deviceProvider: @MainActor (String) -> (any BluetoothDeviceControlling)?
+    private let liveHardwareEnabled: Bool
+    private let postReleaseDelay: Duration
+    private let postUnpairDelay: Duration
+    private let pairRetryDelay: Duration
+    private let pairDeadline: TimeInterval
+    private let onStatusChange: (@MainActor (String, Bool) -> Void)?
+
+    var isBluetoothPoweredOn: Bool { powerChecker.isBluetoothPoweredOn }
 
     override init() {
         let prefs = AutoConnectStore.load()
+        self.remembered = RememberedStore.load()
+        self.hiddenAddresses = HiddenDevicesStore.load()
         self.autoConnectOnWake = prefs.isEnabled
         self.autoConnectAddresses = prefs.deviceAddresses
+        self.powerChecker = IOBluetoothPowerChecker()
+        self.deviceProvider = { address in
+            IOBluetoothDevice(addressString: address).map(IOBluetoothDeviceController.init)
+        }
+        self.liveHardwareEnabled = true
+        self.postReleaseDelay = .milliseconds(500)
+        self.postUnpairDelay = .seconds(1)
+        self.pairRetryDelay = .seconds(2)
+        self.pairDeadline = 25
+        self.onStatusChange = nil
         super.init()
         refresh()
         connectNote = IOBluetoothDevice.register(forConnectNotifications: self,
@@ -41,6 +142,31 @@ final class BluetoothManager: NSObject, ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
         }
+    }
+
+    init(
+        powerChecker: BluetoothPowerChecking,
+        deviceProvider: @escaping @MainActor (String) -> (any BluetoothDeviceControlling)?,
+        remembered: [RememberedDevice] = [],
+        postReleaseDelay: Duration = .zero,
+        postUnpairDelay: Duration = .zero,
+        pairRetryDelay: Duration = .zero,
+        pairDeadline: TimeInterval = 5,
+        onStatusChange: (@MainActor (String, Bool) -> Void)? = nil
+    ) {
+        self.remembered = remembered
+        self.hiddenAddresses = []
+        self.autoConnectOnWake = false
+        self.autoConnectAddresses = []
+        self.powerChecker = powerChecker
+        self.deviceProvider = deviceProvider
+        self.liveHardwareEnabled = false
+        self.postReleaseDelay = postReleaseDelay
+        self.postUnpairDelay = postUnpairDelay
+        self.pairRetryDelay = pairRetryDelay
+        self.pairDeadline = pairDeadline
+        self.onStatusChange = onStatusChange
+        super.init()
     }
 
     @objc private func deviceConnected(_ note: IOBluetoothUserNotification, device: IOBluetoothDevice) {
@@ -258,7 +384,7 @@ final class BluetoothManager: NSObject, ObservableObject {
 
     func connect(_ address: String) {
         run(address, "Connecting") { [self] device in
-            let r = await ConnectionWaiter.open(device, timeout: 10)
+            let r = await device.openConnection(timeout: 10)
             if r != kIOReturnSuccess { throw BTError("Could not connect (\(hex(r)))") }
             return "Connected \(name(device))"
         }
@@ -276,8 +402,8 @@ final class BluetoothManager: NSObject, ObservableObject {
     func release(_ address: String) {
         run(address, "Releasing") { [self] device in
             if device.isConnected() { device.closeConnection() }
-            if device.isPaired() { try unpair(device) }
-            try? await Task.sleep(for: .milliseconds(500))
+            if device.isPaired() { try device.unpair() }
+            try? await Task.sleep(for: postReleaseDelay)
             return "Released \(name(device)) — grab it on the other Mac"
         }
     }
@@ -288,24 +414,33 @@ final class BluetoothManager: NSObject, ObservableObject {
             if device.isConnected() { return "\(name(device)) is already connected" }
 
             if device.isPaired() {
-                if await ConnectionWaiter.open(device, timeout: 6) == kIOReturnSuccess {
+                if await device.openConnection(timeout: 6) == kIOReturnSuccess {
                     return "Connected \(name(device))"
                 }
+                // Re-check Bluetooth power before destroying an existing bond.
+                guard BluetoothOperationGuard.canUnpairAfterFailedReconnect(
+                    isBluetoothPoweredOn: isBluetoothPoweredOn
+                ) else {
+                    throw BTError(BluetoothOperationGuard.radioOffMidAttemptMessage)
+                }
                 // Bond is probably stale (another Mac paired it since). Start over.
-                try unpair(device)
-                try? await Task.sleep(for: .seconds(1))
+                try device.unpair()
+                try? await Task.sleep(for: postUnpairDelay)
             }
 
-            let deadline = Date().addingTimeInterval(25)
+            let deadline = Date().addingTimeInterval(pairDeadline)
             var last: IOReturn = ioReturnTimeout
             while Date() < deadline {
-                last = await PairingSession.pair(device, timeout: 12)
+                guard isBluetoothPoweredOn else {
+                    throw BTError(BluetoothOperationGuard.radioOffMidAttemptMessage)
+                }
+                last = await device.pair(timeout: 12)
                 if last == kIOReturnSuccess {
-                    if await ConnectionWaiter.open(device, timeout: 8) == kIOReturnSuccess || device.isConnected() {
+                    if await device.openConnection(timeout: 8) == kIOReturnSuccess || device.isConnected() {
                         return "Grabbed \(name(device))"
                     }
                 }
-                try? await Task.sleep(for: .seconds(2))
+                try? await Task.sleep(for: pairRetryDelay)
             }
             throw BTError("Could not pair \(name(device)) (\(hex(last))). Release it on the other Mac, or switch it off and on, then try again.")
         }
@@ -325,32 +460,30 @@ final class BluetoothManager: NSObject, ObservableObject {
     // MARK: - Helpers
 
     private func run(_ address: String, _ verb: String,
-                     _ work: @escaping @MainActor (IOBluetoothDevice) async throws -> String) {
+                     _ work: @escaping @MainActor (any BluetoothDeviceControlling) async throws -> String) {
         guard !busy.contains(address) else { return }
+        if let errorMessage = BluetoothOperationGuard.preflightError(isBluetoothPoweredOn: isBluetoothPoweredOn) {
+            setStatus(errorMessage, notify: true)
+            return
+        }
         wakeAutoConnector.cancel(address: address)
         wakeProbing.remove(address)
-        guard let device = IOBluetoothDevice(addressString: address) else {
+        guard let device = deviceProvider(address) else {
             setStatus("Unknown device \(address)", notify: true); return
         }
         busy.insert(address)
         setStatus("\(verb) \(name(device))…", notify: false)
         Task { @MainActor in
-            defer { busy.remove(address); refresh() }
+            defer {
+                busy.remove(address)
+                if liveHardwareEnabled { refresh() }
+            }
             do { setStatus(try await work(device), notify: true) }
             catch { setStatus("\(error)", notify: true) }
         }
     }
 
-    private func unpair(_ device: IOBluetoothDevice) throws {
-        // Private API (same call blueutil --unpair uses). Guarded in case Apple removes it.
-        let sel = Selector(("remove"))
-        guard device.responds(to: sel) else {
-            throw BTError("This macOS version doesn't support unpairing from apps; remove the device in System Settings")
-        }
-        device.perform(sel)
-    }
-
-    private func name(_ device: IOBluetoothDevice) -> String {
+    private func name(_ device: any BluetoothDeviceControlling) -> String {
         device.name ?? remembered.first { $0.address == device.addressString?.lowercased() }?.name
             ?? device.addressString ?? "device"
     }
@@ -359,7 +492,8 @@ final class BluetoothManager: NSObject, ObservableObject {
 
     private func setStatus(_ text: String, notify: Bool) {
         status = text
-        guard notify, Bundle.main.bundleIdentifier != nil else { return }
+        onStatusChange?(text, notify)
+        guard liveHardwareEnabled, notify, Bundle.main.bundleIdentifier != nil else { return }
         let content = UNMutableNotificationContent()
         content.title = "BlueFlip"
         content.body = text
