@@ -28,6 +28,7 @@ private final class MockBluetoothDeviceController: BluetoothDeviceControlling {
     var closeHandler: (() -> IOReturn)?
     var pairHandler: ((Int) async -> IOReturn)?
     var unpairHandler: (() throws -> Void)?
+    var unpairClearsPaired = true
 
     init(
         address: String,
@@ -75,7 +76,9 @@ private final class MockBluetoothDeviceController: BluetoothDeviceControlling {
         if let unpairHandler {
             try unpairHandler()
         }
-        paired = false
+        if unpairClearsPaired {
+            paired = false
+        }
     }
 }
 
@@ -473,5 +476,178 @@ final class BluetoothOperationGuardTests: XCTestCase {
         XCTAssertEqual(finalNotification?.0, "Connected Keychron K2")
         XCTAssertEqual(finalNotification?.1, true)
         XCTAssertEqual(manager.status, "Connected Keychron K2")
+    }
+
+    func testReleaseShortCircuitsWhenDeviceIsAlreadyUnpaired() async {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let device = MockBluetoothDeviceController(address: sampleAddress, connected: false, paired: false)
+
+        let finishedExp = expectation(description: "release short-circuits for unpaired device")
+        var finalNotification: (String, Bool)?
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in device },
+            postReleaseDelay: .seconds(5),
+            onStatusChange: { text, notify in
+                if notify {
+                    finalNotification = (text, notify)
+                    finishedExp.fulfill()
+                }
+            }
+        )
+
+        manager.release(sampleAddress)
+
+        await fulfillment(of: [finishedExp], timeout: 1.0)
+
+        XCTAssertEqual(device.closeCallCount, 0)
+        XCTAssertEqual(device.unpairCallCount, 0)
+        XCTAssertTrue(manager.busy.isEmpty)
+        XCTAssertEqual(finalNotification?.0, "Keychron K2 is already unpaired")
+        XCTAssertEqual(finalNotification?.1, true)
+        XCTAssertEqual(manager.status, "Keychron K2 is already unpaired")
+        XCTAssertFalse(manager.status.contains("Released"))
+    }
+
+    func testReleaseThrowsErrorWhenDeviceRemainsPairedAfterUnpair() async {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let device = MockBluetoothDeviceController(address: sampleAddress, connected: true, paired: true)
+        device.unpairClearsPaired = false
+
+        let finishedExp = expectation(description: "release reports error when unpair leaves device paired")
+        var finalNotification: (String, Bool)?
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in device },
+            onStatusChange: { text, notify in
+                if notify {
+                    finalNotification = (text, notify)
+                    finishedExp.fulfill()
+                }
+            }
+        )
+
+        manager.release(sampleAddress)
+
+        await fulfillment(of: [finishedExp], timeout: 2.0)
+
+        XCTAssertEqual(device.closeCallCount, 1)
+        XCTAssertEqual(device.unpairCallCount, 1)
+        XCTAssertTrue(device.paired)
+        XCTAssertTrue(manager.busy.isEmpty)
+        XCTAssertEqual(
+            finalNotification?.0,
+            "Could not unpair Keychron K2. Remove it in System Settings → Bluetooth, then try again."
+        )
+        XCTAssertEqual(finalNotification?.1, true)
+        XCTAssertEqual(
+            manager.status,
+            "Could not unpair Keychron K2. Remove it in System Settings → Bluetooth, then try again."
+        )
+    }
+
+    func testReleaseSucceedsWhenDeviceBecomesUnpairedAfterUnpair() async {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let device = MockBluetoothDeviceController(address: sampleAddress, connected: true, paired: true)
+
+        let finishedExp = expectation(description: "release succeeds once device is unpaired")
+        var finalNotification: (String, Bool)?
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in device },
+            onStatusChange: { text, notify in
+                if notify {
+                    finalNotification = (text, notify)
+                    finishedExp.fulfill()
+                }
+            }
+        )
+
+        manager.release(sampleAddress)
+
+        await fulfillment(of: [finishedExp], timeout: 2.0)
+
+        XCTAssertEqual(device.closeCallCount, 1)
+        XCTAssertEqual(device.unpairCallCount, 1)
+        XCTAssertFalse(device.connected)
+        XCTAssertFalse(device.paired)
+        XCTAssertTrue(manager.busy.isEmpty)
+        XCTAssertEqual(finalNotification?.0, "Released Keychron K2 — grab it on the other Mac")
+        XCTAssertEqual(finalNotification?.1, true)
+        XCTAssertEqual(manager.status, "Released Keychron K2 — grab it on the other Mac")
+    }
+
+    func testReleaseAttemptsUnpairEvenWhenCloseConnectionFailsWhileStillConnected() async {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let device = MockBluetoothDeviceController(address: sampleAddress, connected: true, paired: true)
+        device.closeHandler = { ioReturnTimeout }
+
+        let finishedExp = expectation(description: "release still attempts unpair if closeConnection fails")
+        var finalStatus: String?
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in device },
+            onStatusChange: { text, notify in
+                if notify {
+                    finalStatus = text
+                    finishedExp.fulfill()
+                }
+            }
+        )
+
+        manager.release(sampleAddress)
+
+        await fulfillment(of: [finishedExp], timeout: 2.0)
+
+        XCTAssertEqual(device.closeCallCount, 1)
+        XCTAssertEqual(device.unpairCallCount, 1)
+        XCTAssertFalse(device.paired)
+        XCTAssertTrue(manager.busy.isEmpty)
+        XCTAssertEqual(finalStatus, "Released Keychron K2 — grab it on the other Mac")
+    }
+
+    func testGrabReportsOpenConnectionFailureCodeInsteadOfSuccessWhenPairSucceedsAndConnectFails() async {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let device = MockBluetoothDeviceController(address: sampleAddress, connected: false, paired: false)
+        device.pairHandler = { _ in
+            device.paired = true
+            return kIOReturnSuccess
+        }
+        device.openHandler = { _ in ioReturnTimeout }
+
+        let finishedExp = expectation(description: "grab fails with connection error code, not 0x00000000")
+        var finalNotification: (String, Bool)?
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in device },
+            pairRetryDelay: .milliseconds(50),
+            pairDeadline: 0.03,
+            onStatusChange: { text, notify in
+                if notify {
+                    finalNotification = (text, notify)
+                    finishedExp.fulfill()
+                }
+            }
+        )
+
+        manager.grab(sampleAddress)
+
+        await fulfillment(of: [finishedExp], timeout: 2.0)
+
+        XCTAssertEqual(device.pairCalls.count, 1)
+        XCTAssertEqual(device.openCalls.count, 1)
+        XCTAssertTrue(manager.busy.isEmpty)
+        XCTAssertEqual(finalNotification?.1, true)
+        XCTAssertEqual(
+            finalNotification?.0,
+            "Could not pair Keychron K2 (0xE00002D6). Release it on the other Mac, or switch it off and on, then try again."
+        )
+        XCTAssertFalse(manager.status.contains("0x00000000"))
+        XCTAssertTrue(manager.status.contains("0xE00002D6"))
     }
 }

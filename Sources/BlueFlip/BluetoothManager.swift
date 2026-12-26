@@ -111,11 +111,14 @@ final class BluetoothManager: NSObject, ObservableObject {
     private let powerChecker: BluetoothPowerChecking
     private let deviceProvider: @MainActor (String) -> (any BluetoothDeviceControlling)?
     private let liveHardwareEnabled: Bool
+    private let disconnectPollDelay: Duration
     private let postReleaseDelay: Duration
     private let postUnpairDelay: Duration
     private let pairRetryDelay: Duration
     private let pairDeadline: TimeInterval
     private let onStatusChange: (@MainActor (String, Bool) -> Void)?
+
+    private static let disconnectPollAttempts = 6
 
     var isBluetoothPoweredOn: Bool { powerChecker.isBluetoothPoweredOn }
 
@@ -130,6 +133,7 @@ final class BluetoothManager: NSObject, ObservableObject {
             IOBluetoothDevice(addressString: address).map(IOBluetoothDeviceController.init)
         }
         self.liveHardwareEnabled = true
+        self.disconnectPollDelay = .milliseconds(50)
         self.postReleaseDelay = .milliseconds(500)
         self.postUnpairDelay = .seconds(1)
         self.pairRetryDelay = .seconds(2)
@@ -148,6 +152,7 @@ final class BluetoothManager: NSObject, ObservableObject {
         powerChecker: BluetoothPowerChecking,
         deviceProvider: @escaping @MainActor (String) -> (any BluetoothDeviceControlling)?,
         remembered: [RememberedDevice] = [],
+        disconnectPollDelay: Duration = .zero,
         postReleaseDelay: Duration = .zero,
         postUnpairDelay: Duration = .zero,
         pairRetryDelay: Duration = .zero,
@@ -161,6 +166,7 @@ final class BluetoothManager: NSObject, ObservableObject {
         self.powerChecker = powerChecker
         self.deviceProvider = deviceProvider
         self.liveHardwareEnabled = false
+        self.disconnectPollDelay = disconnectPollDelay
         self.postReleaseDelay = postReleaseDelay
         self.postUnpairDelay = postUnpairDelay
         self.pairRetryDelay = pairRetryDelay
@@ -403,10 +409,32 @@ final class BluetoothManager: NSObject, ObservableObject {
     /// Disconnect and unpair so another Mac can pair the device.
     func release(_ address: String) {
         run(address, "Releasing") { [self] device in
-            if device.isConnected() { device.closeConnection() }
-            if device.isPaired() { try device.unpair() }
-            try? await Task.sleep(for: postReleaseDelay)
+            guard device.isPaired() else {
+                return "\(name(device)) is already unpaired"
+            }
+            if device.isConnected() {
+                _ = device.closeConnection()
+                await waitForDisconnect(device)
+            }
+            try device.unpair()
+            if postReleaseDelay > .zero {
+                try? await Task.sleep(for: postReleaseDelay)
+            }
+            guard !device.isPaired() else {
+                throw BTError("Could not unpair \(name(device)). Remove it in System Settings → Bluetooth, then try again.")
+            }
             return "Released \(name(device)) — grab it on the other Mac"
+        }
+    }
+
+    private func waitForDisconnect(_ device: any BluetoothDeviceControlling) async {
+        for _ in 0..<Self.disconnectPollAttempts {
+            guard device.isConnected() else { return }
+            if disconnectPollDelay > .zero {
+                try? await Task.sleep(for: disconnectPollDelay)
+            } else {
+                await Task.yield()
+            }
         }
     }
 
@@ -438,9 +466,11 @@ final class BluetoothManager: NSObject, ObservableObject {
                 }
                 last = await device.pair(timeout: 12)
                 if last == kIOReturnSuccess {
-                    if await device.openConnection(timeout: 8) == kIOReturnSuccess || device.isConnected() {
+                    let connectResult = await device.openConnection(timeout: 8)
+                    if connectResult == kIOReturnSuccess || device.isConnected() {
                         return "Grabbed \(name(device))"
                     }
+                    last = connectResult
                 }
                 try? await Task.sleep(for: pairRetryDelay)
             }
