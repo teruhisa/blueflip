@@ -160,6 +160,8 @@ final class BluetoothManager: NSObject, ObservableObject {
         pairedDevicesProvider: @escaping @MainActor () -> [DeviceInfo] = { [] },
         disconnectNotificationRegistrar: (@MainActor (String) -> Bool)? = nil,
         remembered: [RememberedDevice] = [],
+        hiddenAddresses: Set<String> = [],
+        autoConnectAddresses: Set<String> = [],
         disconnectPollDelay: Duration = .zero,
         postReleaseDelay: Duration = .zero,
         postUnpairDelay: Duration = .zero,
@@ -167,10 +169,10 @@ final class BluetoothManager: NSObject, ObservableObject {
         pairDeadline: TimeInterval = 5,
         onStatusChange: (@MainActor (String, Bool) -> Void)? = nil
     ) {
-        self.remembered = remembered
-        self.hiddenAddresses = []
+        self.remembered = RememberedStore.normalize(remembered)
+        self.hiddenAddresses = Set(hiddenAddresses.compactMap { normalizeAddress($0) })
         self.autoConnectOnWake = false
-        self.autoConnectAddresses = []
+        self.autoConnectAddresses = Set(autoConnectAddresses.compactMap { normalizeAddress($0) })
         self.powerChecker = powerChecker
         self.deviceProvider = deviceProvider
         self.pairedDevicesProvider = pairedDevicesProvider
@@ -204,9 +206,13 @@ final class BluetoothManager: NSObject, ObservableObject {
         refresh()
     }
 
+    private func canonicalAddress(_ address: String) -> String {
+        normalizeAddress(address) ?? address.lowercased()
+    }
+
     private func normalizedAddress(for device: IOBluetoothDevice) -> String? {
         guard let addr = device.addressString else { return nil }
-        let normalized = normalizeAddress(addr) ?? addr.lowercased()
+        let normalized = canonicalAddress(addr)
         return normalized.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : normalized
     }
 
@@ -321,10 +327,23 @@ final class BluetoothManager: NSObject, ObservableObject {
         }
     }
 
-    func info(for address: String) -> DeviceInfo? { paired.first { $0.address == address } }
-    func isRemembered(_ address: String) -> Bool { remembered.contains { $0.address == address } }
-    func isAutoConnectEnabled(for address: String) -> Bool { autoConnectAddresses.contains(address) }
-    func isHidden(_ address: String) -> Bool { hiddenAddresses.contains(address) }
+    func info(for address: String) -> DeviceInfo? {
+        let addr = canonicalAddress(address)
+        return paired.first { canonicalAddress($0.address) == addr }
+    }
+
+    func isRemembered(_ address: String) -> Bool {
+        let addr = canonicalAddress(address)
+        return remembered.contains { canonicalAddress($0.address) == addr }
+    }
+
+    func isAutoConnectEnabled(for address: String) -> Bool {
+        autoConnectAddresses.contains(canonicalAddress(address))
+    }
+
+    func isHidden(_ address: String) -> Bool {
+        hiddenAddresses.contains(canonicalAddress(address))
+    }
 
     var groupedDevices: [DeviceCategoryGroup] {
         DeviceCategoryGrouper.mergeAndGroup(
@@ -354,18 +373,24 @@ final class BluetoothManager: NSObject, ObservableObject {
     func hideDevice(_ address: String) {
         guard let addr = normalizeAddress(address) else { return }
         hiddenAddresses.insert(addr)
-        HiddenDevicesStore.save(hiddenAddresses)
+        if liveHardwareEnabled {
+            HiddenDevicesStore.save(hiddenAddresses)
+        }
     }
 
     func unhideDevice(_ address: String) {
         guard let addr = normalizeAddress(address) else { return }
         hiddenAddresses.remove(addr)
-        HiddenDevicesStore.save(hiddenAddresses)
+        if liveHardwareEnabled {
+            HiddenDevicesStore.save(hiddenAddresses)
+        }
     }
 
     func unhideAllDevices() {
         hiddenAddresses.removeAll()
-        HiddenDevicesStore.save(hiddenAddresses)
+        if liveHardwareEnabled {
+            HiddenDevicesStore.save(hiddenAddresses)
+        }
     }
 
     // MARK: - Auto-connect on wake
@@ -451,6 +476,7 @@ final class BluetoothManager: NSObject, ObservableObject {
     }
 
     private func saveAutoConnectPreferences() {
+        guard liveHardwareEnabled else { return }
         AutoConnectStore.save(AutoConnectPreferences(
             isEnabled: autoConnectOnWake,
             deviceAddresses: autoConnectAddresses
@@ -468,15 +494,20 @@ final class BluetoothManager: NSObject, ObservableObject {
             category: live?.category,
             symbolName: live?.symbolName
         ))
-        RememberedStore.save(remembered)
-        if hiddenAddresses.remove(addr) != nil {
+        if liveHardwareEnabled {
+            RememberedStore.save(remembered)
+        }
+        if hiddenAddresses.remove(addr) != nil, liveHardwareEnabled {
             HiddenDevicesStore.save(hiddenAddresses)
         }
     }
 
     func forget(_ address: String) {
-        remembered.removeAll { $0.address == address }
-        RememberedStore.save(remembered)
+        let addr = canonicalAddress(address)
+        remembered.removeAll { canonicalAddress($0.address) == addr }
+        if liveHardwareEnabled {
+            RememberedStore.save(remembered)
+        }
     }
 
     // MARK: - Actions
@@ -586,21 +617,22 @@ final class BluetoothManager: NSObject, ObservableObject {
 
     private func run(_ address: String, _ verb: String,
                      _ work: @escaping @MainActor (any BluetoothDeviceControlling) async throws -> String) {
-        guard !busy.contains(address) else { return }
+        let addr = canonicalAddress(address)
+        guard !busy.contains(addr) else { return }
         if let errorMessage = BluetoothOperationGuard.preflightError(isBluetoothPoweredOn: isBluetoothPoweredOn) {
             setStatus(errorMessage, notify: true)
             return
         }
-        wakeAutoConnector.cancel(address: address)
-        wakeProbing.remove(address)
-        guard let device = deviceProvider(address) else {
-            setStatus("Unknown device \(address)", notify: true); return
+        wakeAutoConnector.cancel(address: addr)
+        wakeProbing.remove(addr)
+        guard let device = deviceProvider(addr) else {
+            setStatus("Unknown device \(addr)", notify: true); return
         }
-        busy.insert(address)
+        busy.insert(addr)
         setStatus("\(verb) \(name(device))…", notify: false)
         Task { @MainActor in
             defer {
-                busy.remove(address)
+                busy.remove(addr)
                 if liveHardwareEnabled { refresh() }
             }
             do { setStatus(try await work(device), notify: true) }
@@ -609,8 +641,15 @@ final class BluetoothManager: NSObject, ObservableObject {
     }
 
     private func name(_ device: any BluetoothDeviceControlling) -> String {
-        device.name ?? remembered.first { $0.address == device.addressString?.lowercased() }?.name
-            ?? device.addressString ?? "device"
+        if let name = device.name { return name }
+        if let rawAddress = device.addressString {
+            let addr = canonicalAddress(rawAddress)
+            if let rememberedName = remembered.first(where: { canonicalAddress($0.address) == addr })?.name {
+                return rememberedName
+            }
+            return rawAddress
+        }
+        return "device"
     }
 
     private func hex(_ r: IOReturn) -> String { String(format: "0x%08X", UInt32(bitPattern: r)) }
