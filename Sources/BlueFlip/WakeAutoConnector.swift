@@ -56,6 +56,7 @@ final class WakeAutoConnector {
     private let prober: WakeBluetoothProbing
     private let config: Config
     private var activeTask: Task<Void, Never>?
+    private var inFlightDeviceProbe: (address: String, task: Task<IOReturn, Never>)?
     private var cancelledAddresses: Set<String> = []
     private var probeGeneration: UInt64 = 0
 
@@ -73,6 +74,8 @@ final class WakeAutoConnector {
     ) {
         probeGeneration &+= 1
         let generation = probeGeneration
+        inFlightDeviceProbe?.task.cancel()
+        inFlightDeviceProbe = nil
         activeTask?.cancel()
         activeTask = nil
         cancelledAddresses.removeAll()
@@ -86,6 +89,8 @@ final class WakeAutoConnector {
             guard let self else { return }
             defer {
                 if self.probeGeneration == generation {
+                    self.inFlightDeviceProbe?.task.cancel()
+                    self.inFlightDeviceProbe = nil
                     onProbingChanged([])
                     self.activeTask = nil
                 }
@@ -112,7 +117,22 @@ final class WakeAutoConnector {
 
                     guard self.probeGeneration == generation else { return }
                     onProbingChanged([address])
-                    let status = await self.prober.openConnection(address, timeout: self.config.connectTimeout)
+                    guard self.probeGeneration == generation, !Task.isCancelled else { return }
+                    guard !self.cancelledAddresses.contains(address) else {
+                        onProbingChanged([])
+                        continue
+                    }
+
+                    let timeout = self.config.connectTimeout
+                    let probeTask = Task<IOReturn, Never> { @MainActor [weak self] in
+                        guard let self, !Task.isCancelled else { return ioReturnTimeout }
+                        return await self.prober.openConnection(address, timeout: timeout)
+                    }
+                    self.inFlightDeviceProbe = (address: address, task: probeTask)
+                    let status = await probeTask.value
+                    if self.probeGeneration == generation, self.inFlightDeviceProbe?.task == probeTask {
+                        self.inFlightDeviceProbe = nil
+                    }
                     guard self.probeGeneration == generation else { return }
                     onProbingChanged([])
 
@@ -139,10 +159,16 @@ final class WakeAutoConnector {
 
     func cancel(address: String) {
         cancelledAddresses.insert(address)
+        if inFlightDeviceProbe?.address == address {
+            inFlightDeviceProbe?.task.cancel()
+            inFlightDeviceProbe = nil
+        }
     }
 
     func cancelAll() {
         probeGeneration &+= 1
+        inFlightDeviceProbe?.task.cancel()
+        inFlightDeviceProbe = nil
         activeTask?.cancel()
         activeTask = nil
         cancelledAddresses.removeAll()

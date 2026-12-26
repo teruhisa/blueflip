@@ -164,6 +164,142 @@ final class WakeAutoConnectorTests: XCTestCase {
         XCTAssertEqual(connectedCount, 0)
     }
 
+    func testCancelAddressAbortsInFlightOpenConnectionAndProceedsImmediatelyToNextDevice() async {
+        let prober = MockWakeBluetoothProber()
+        let deviceA = "aa-bb-cc-dd-ee-01"
+        let deviceB = "aa-bb-cc-dd-ee-02"
+        prober.paired = [deviceA, deviceB]
+        prober.names = [deviceA: "Headset A", deviceB: "Headset B"]
+
+        let deviceAStarted = expectation(description: "Device A entered openConnection")
+        let deviceACancelled = expectation(description: "Device A openConnection cancelled immediately")
+        let deviceBConnected = expectation(description: "Device B connected immediately after Device A cancel")
+
+        prober.openHandler = { addr, _ in
+            if addr == deviceA {
+                deviceAStarted.fulfill()
+                do {
+                    try await Task.sleep(for: .seconds(10))
+                    return kIOReturnSuccess
+                } catch {
+                    deviceACancelled.fulfill()
+                    return ioReturnTimeout
+                }
+            } else if addr == deviceB {
+                prober.connected.insert(addr)
+                return kIOReturnSuccess
+            }
+            return ioReturnTimeout
+        }
+
+        let longTimeoutConfig = WakeAutoConnector.Config(
+            settleDelay: 0,
+            powerWaitAttempts: 2,
+            powerWaitInterval: 0.01,
+            maxRounds: 3,
+            connectTimeout: 10.0,
+            retryDelay: 0.01
+        )
+        let connector = WakeAutoConnector(prober: prober, config: longTimeoutConfig)
+        var connectedEvents: [(String, String)] = []
+        var probingHistory: [Set<String>] = []
+
+        connector.triggerWakeProbe(
+            addresses: { [deviceA, deviceB] },
+            isMacActive: { true },
+            isBusy: { _ in false },
+            onProbingChanged: { probingHistory.append($0) },
+            onConnected: { addr, name in
+                connectedEvents.append((addr, name))
+                if addr == deviceB {
+                    deviceBConnected.fulfill()
+                }
+            }
+        )
+
+        await fulfillment(of: [deviceAStarted], timeout: 2.0)
+
+        let cancelStartTime = Date()
+        connector.cancel(address: deviceA)
+
+        await fulfillment(of: [deviceACancelled, deviceBConnected], timeout: 2.0)
+        let elapsed = Date().timeIntervalSince(cancelStartTime)
+        // Let defer cleanup settle.
+        try? await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertLessThan(elapsed, 1.0, "Cancelling in-flight device should abort immediately without waiting for timeout")
+        XCTAssertEqual(prober.attempts, [deviceA, deviceB])
+        XCTAssertEqual(connectedEvents.count, 1)
+        XCTAssertEqual(connectedEvents[0].0, deviceB)
+        XCTAssertEqual(connectedEvents[0].1, "Headset B")
+        XCTAssertEqual(probingHistory.last, [])
+    }
+
+    func testCancelDifferentAddressDoesNotAbortInFlightOpenConnection() async {
+        let prober = MockWakeBluetoothProber()
+        let deviceA = "aa-bb-cc-dd-ee-01"
+        let deviceB = "aa-bb-cc-dd-ee-02"
+        prober.paired = [deviceA, deviceB]
+        prober.names = [deviceA: "Headset A", deviceB: "Headset B"]
+
+        let deviceAStarted = expectation(description: "Device A entered openConnection")
+        let deviceAConnected = expectation(description: "Device A completes connection")
+        var deviceAContinuation: CheckedContinuation<IOReturn, Never>?
+        var deviceAWasCancelled = false
+
+        prober.openHandler = { addr, _ in
+            guard addr == deviceA else {
+                XCTFail("Cancelled device B should not be probed")
+                return ioReturnTimeout
+            }
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { cont in
+                    deviceAContinuation = cont
+                    deviceAStarted.fulfill()
+                }
+            } onCancel: {
+                Task { @MainActor in
+                    deviceAWasCancelled = true
+                    deviceAContinuation?.resume(returning: ioReturnTimeout)
+                    deviceAContinuation = nil
+                }
+            }
+        }
+
+        let connector = WakeAutoConnector(prober: prober, config: fastConfig)
+        var connectedEvents: [(String, String)] = []
+
+        connector.triggerWakeProbe(
+            addresses: { [deviceA, deviceB] },
+            isMacActive: { true },
+            isBusy: { _ in false },
+            onProbingChanged: { _ in },
+            onConnected: { addr, name in
+                connectedEvents.append((addr, name))
+                deviceAConnected.fulfill()
+            }
+        )
+
+        await fulfillment(of: [deviceAStarted], timeout: 2.0)
+
+        // Cancel Device B while Device A is in-flight.
+        connector.cancel(address: deviceB)
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertFalse(deviceAWasCancelled, "Cancelling Device B must not cancel Device A's in-flight probe")
+
+        // Resume Device A with success.
+        prober.connected.insert(deviceA)
+        deviceAContinuation?.resume(returning: kIOReturnSuccess)
+        deviceAContinuation = nil
+
+        await fulfillment(of: [deviceAConnected], timeout: 2.0)
+        try? await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertEqual(prober.attempts, [deviceA])
+        XCTAssertEqual(connectedEvents.count, 1)
+        XCTAssertEqual(connectedEvents[0].0, deviceA)
+    }
+
     func testOverlappingWakeProbeDoesNotClobberNewerProbeStateActiveTaskOrFireStaleConnected() async {
         let prober = MockWakeBluetoothProber()
         let addr1 = "aa-bb-cc-dd-ee-01"
