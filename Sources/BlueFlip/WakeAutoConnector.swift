@@ -57,6 +57,7 @@ final class WakeAutoConnector {
     private let config: Config
     private var activeTask: Task<Void, Never>?
     private var cancelledAddresses: Set<String> = []
+    private var probeGeneration: UInt64 = 0
 
     init(prober: WakeBluetoothProbing? = nil, config: Config = Config()) {
         self.prober = prober ?? IOBluetoothWakeProber()
@@ -70,7 +71,10 @@ final class WakeAutoConnector {
         onProbingChanged: @escaping @MainActor (Set<String>) -> Void,
         onConnected: @escaping @MainActor (String, String) -> Void
     ) {
+        probeGeneration &+= 1
+        let generation = probeGeneration
         activeTask?.cancel()
+        activeTask = nil
         cancelledAddresses.removeAll()
 
         guard !addresses().isEmpty else {
@@ -81,41 +85,48 @@ final class WakeAutoConnector {
         activeTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                onProbingChanged([])
-                self.activeTask = nil
+                if self.probeGeneration == generation {
+                    onProbingChanged([])
+                    self.activeTask = nil
+                }
             }
 
             if self.config.settleDelay > 0 {
                 try? await Task.sleep(for: .seconds(self.config.settleDelay))
             }
-            guard !Task.isCancelled, isMacActive() else { return }
+            guard self.probeGeneration == generation, !Task.isCancelled, isMacActive() else { return }
 
             guard await self.waitForBluetoothPower(isMacActive: isMacActive) else { return }
 
             for round in 1...max(1, self.config.maxRounds) {
-                guard !Task.isCancelled, isMacActive() else { return }
+                guard self.probeGeneration == generation, !Task.isCancelled, isMacActive() else { return }
 
                 let candidates = self.eligibleCandidates(from: addresses(), isBusy: isBusy)
                 guard !candidates.isEmpty else { return }
 
                 for address in candidates {
-                    guard !Task.isCancelled, isMacActive() else { return }
+                    guard self.probeGeneration == generation, !Task.isCancelled, isMacActive() else { return }
                     guard self.isStillEligible(address, activeAddresses: addresses(), isBusy: isBusy) else {
                         continue
                     }
 
+                    guard self.probeGeneration == generation else { return }
                     onProbingChanged([address])
                     let status = await self.prober.openConnection(address, timeout: self.config.connectTimeout)
+                    guard self.probeGeneration == generation else { return }
                     onProbingChanged([])
 
-                    guard !Task.isCancelled, !self.cancelledAddresses.contains(address) else { continue }
+                    guard self.probeGeneration == generation, !Task.isCancelled, !self.cancelledAddresses.contains(address) else {
+                        continue
+                    }
                     if status == kIOReturnSuccess || self.prober.isConnected(address) {
+                        guard self.probeGeneration == generation else { return }
                         onConnected(address, self.prober.displayName(for: address))
                     }
                 }
 
                 if round < self.config.maxRounds {
-                    guard !Task.isCancelled, isMacActive() else { return }
+                    guard self.probeGeneration == generation, !Task.isCancelled, isMacActive() else { return }
                     let remaining = self.eligibleCandidates(from: addresses(), isBusy: isBusy)
                     guard !remaining.isEmpty else { return }
                     if self.config.retryDelay > 0 {
@@ -131,6 +142,7 @@ final class WakeAutoConnector {
     }
 
     func cancelAll() {
+        probeGeneration &+= 1
         activeTask?.cancel()
         activeTask = nil
         cancelledAddresses.removeAll()

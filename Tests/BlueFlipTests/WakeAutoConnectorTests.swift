@@ -163,4 +163,222 @@ final class WakeAutoConnectorTests: XCTestCase {
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertEqual(connectedCount, 0)
     }
+
+    func testOverlappingWakeProbeDoesNotClobberNewerProbeStateActiveTaskOrFireStaleConnected() async {
+        let prober = MockWakeBluetoothProber()
+        let addr1 = "aa-bb-cc-dd-ee-01"
+        let addr2 = "aa-bb-cc-dd-ee-02"
+        prober.paired = [addr1, addr2]
+        prober.names = [addr1: "Headset One", addr2: "Headset Two"]
+
+        let task1Started = expectation(description: "task 1 entered openConnection")
+        let task2Started = expectation(description: "task 2 entered openConnection")
+        let task2Cancelled = expectation(description: "task 2 cancelled by cancelAll")
+
+        var task1Continuation: CheckedContinuation<IOReturn, Never>?
+        var task2Continuation: CheckedContinuation<IOReturn, Never>?
+
+        prober.openHandler = { addr, _ in
+            if addr == addr1 {
+                // Intentionally ignore task cancellation so Task 1 exits AFTER Task 2 starts.
+                return await withCheckedContinuation { cont in
+                    task1Continuation = cont
+                    task1Started.fulfill()
+                }
+            } else {
+                return await withTaskCancellationHandler {
+                    await withCheckedContinuation { cont in
+                        task2Continuation = cont
+                        task2Started.fulfill()
+                    }
+                } onCancel: {
+                    Task { @MainActor in
+                        task2Cancelled.fulfill()
+                        task2Continuation?.resume(returning: ioReturnTimeout)
+                        task2Continuation = nil
+                    }
+                }
+            }
+        }
+
+        let connector = WakeAutoConnector(prober: prober, config: fastConfig)
+        var currentProbing: Set<String> = []
+        var task2ProbingUpdates: [Set<String>] = []
+        var task1ConnectedCount = 0
+        var task2ConnectedCount = 0
+
+        connector.triggerWakeProbe(
+            addresses: { [addr1] },
+            isMacActive: { true },
+            isBusy: { _ in false },
+            onProbingChanged: { currentProbing = $0 },
+            onConnected: { _, _ in task1ConnectedCount += 1 }
+        )
+
+        await fulfillment(of: [task1Started], timeout: 2.0)
+        XCTAssertEqual(currentProbing, [addr1])
+
+        // Start a second overlapping probe while Task 1 is still suspended in openConnection.
+        connector.triggerWakeProbe(
+            addresses: { [addr2] },
+            isMacActive: { true },
+            isBusy: { _ in false },
+            onProbingChanged: {
+                currentProbing = $0
+                task2ProbingUpdates.append($0)
+            },
+            onConnected: { _, _ in task2ConnectedCount += 1 }
+        )
+
+        await fulfillment(of: [task2Started], timeout: 2.0)
+        XCTAssertEqual(currentProbing, [addr2])
+
+        // Now let Task 1 complete with success AFTER Task 2 is already active.
+        prober.connected.insert(addr1)
+        task1Continuation?.resume(returning: kIOReturnSuccess)
+        task1Continuation = nil
+
+        // Let Task 1 unwind completely including its defer block.
+        try? await Task.sleep(for: .milliseconds(50))
+
+        // Task 1 must NOT wipe Task 2's probing UI state or fire stale onConnected.
+        XCTAssertEqual(currentProbing, [addr2])
+        XCTAssertEqual(task2ProbingUpdates, [[addr2]])
+        XCTAssertEqual(task1ConnectedCount, 0)
+
+        // Task 1 must NOT have cleared activeTask, so cancelAll() still cancels Task 2.
+        connector.cancelAll()
+        await fulfillment(of: [task2Cancelled], timeout: 2.0)
+        try? await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertEqual(task1ConnectedCount, 0)
+        XCTAssertEqual(task2ConnectedCount, 0)
+    }
+
+    func testConnectionWaiterCancellationResumesImmediatelyAndRetainsUntilLateOffMainCallback() async throws {
+        let openIssued = expectation(description: "open issued")
+        weak var capturedWaiter: ConnectionWaiter?
+
+        let startTime = Date()
+        let task = Task<IOReturn, Never> { @MainActor in
+            await ConnectionWaiter.open(timeout: 10.0, gracePeriod: 5.0) { waiter in
+                capturedWaiter = waiter
+                openIssued.fulfill()
+                return kIOReturnSuccess
+            }
+        }
+
+        await fulfillment(of: [openIssued], timeout: 2.0)
+        task.cancel()
+        let status = await task.value
+        let elapsed = Date().timeIntervalSince(startTime)
+
+        XCTAssertEqual(status, ioReturnTimeout)
+        XCTAssertLessThan(elapsed, 1.0, "Cancellation should resume immediately rather than wait for timeout")
+        XCTAssertNotNil(capturedWaiter, "Waiter must remain retained until late callback or grace cleanup")
+
+        let callbackDispatched = expectation(description: "late off-main callback invoked")
+        do {
+            let waiter = try XCTUnwrap(capturedWaiter)
+            DispatchQueue.global(qos: .userInitiated).async {
+                waiter.connectionComplete(nil, status: kIOReturnSuccess)
+                callbackDispatched.fulfill()
+            }
+        }
+
+        await fulfillment(of: [callbackDispatched], timeout: 2.0)
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertNil(capturedWaiter, "Waiter should be released after late callback arrives")
+    }
+
+    func testConnectionWaiterOffMainCallbackResumesWithStatusAndReleasesWaiter() async {
+        weak var capturedWaiter: ConnectionWaiter?
+
+        let status = await ConnectionWaiter.open(timeout: 5.0, gracePeriod: 5.0) { waiter in
+            capturedWaiter = waiter
+            DispatchQueue.global(qos: .userInitiated).async {
+                waiter.connectionComplete(nil, status: kIOReturnSuccess)
+            }
+            return kIOReturnSuccess
+        }
+
+        XCTAssertEqual(status, kIOReturnSuccess)
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertNil(capturedWaiter)
+    }
+
+    func testConnectionWaiterGracePeriodReleasesWaiterWhenCallbackNeverArrives() async {
+        weak var capturedWaiter: ConnectionWaiter?
+
+        let status = await ConnectionWaiter.open(timeout: 0.02, gracePeriod: 0.05) { waiter in
+            capturedWaiter = waiter
+            return kIOReturnSuccess
+        }
+
+        XCTAssertEqual(status, ioReturnTimeout)
+        XCTAssertNotNil(capturedWaiter)
+
+        try? await Task.sleep(for: .milliseconds(120))
+        XCTAssertNil(capturedWaiter)
+    }
+
+    func testPairingSessionCancellationStopsPairAndResumesImmediately() async {
+        let pairStarted = expectation(description: "pairing started")
+        let mockPair = MockBluetoothDevicePairing()
+        mockPair.onStart = {
+            pairStarted.fulfill()
+            return kIOReturnSuccess
+        }
+
+        let startTime = Date()
+        let task = Task<IOReturn, Never> { @MainActor in
+            await PairingSession.pair(timeout: 10.0) { mockPair }
+        }
+
+        await fulfillment(of: [pairStarted], timeout: 2.0)
+        task.cancel()
+        let status = await task.value
+        let elapsed = Date().timeIntervalSince(startTime)
+
+        XCTAssertEqual(status, ioReturnTimeout)
+        XCTAssertLessThan(elapsed, 1.0, "Pairing cancellation should resume immediately")
+        XCTAssertEqual(mockPair.stopCount, 1)
+        XCTAssertNil(mockPair.delegate)
+    }
+
+    func testPairingSessionOffMainFinishedCallbackResumesSafely() async {
+        let mockPair = MockBluetoothDevicePairing()
+        mockPair.onStart = {
+            let session = mockPair.delegate as? PairingSession
+            DispatchQueue.global(qos: .userInitiated).async {
+                session?.devicePairingFinished(nil, error: kIOReturnSuccess)
+            }
+            return kIOReturnSuccess
+        }
+
+        let status = await PairingSession.pair(timeout: 5.0) { mockPair }
+
+        XCTAssertEqual(status, kIOReturnSuccess)
+        XCTAssertEqual(mockPair.stopCount, 0)
+        XCTAssertNil(mockPair.delegate)
+    }
+}
+
+private final class MockBluetoothDevicePairing: BluetoothDevicePairing {
+    weak var delegate: IOBluetoothDevicePairDelegate?
+    var onStart: (() -> IOReturn)?
+    var stopCount = 0
+
+    func setPairingDelegate(_ delegate: IOBluetoothDevicePairDelegate?) {
+        self.delegate = delegate
+    }
+
+    func start() -> IOReturn {
+        onStart?() ?? kIOReturnSuccess
+    }
+
+    func stop() {
+        stopCount += 1
+        delegate = nil
+    }
 }
