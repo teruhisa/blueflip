@@ -82,6 +82,8 @@ private final class MockBluetoothDeviceController: BluetoothDeviceControlling {
 @MainActor
 final class BluetoothOperationGuardTests: XCTestCase {
     private let sampleAddress = "aa-bb-cc-dd-ee-ff"
+    /// Bluetooth HCI error code `ConnectionAlreadyExists` (`0x0B`).
+    private let connectionAlreadyExists: IOReturn = 0x0B
 
     func testOperationGuardPureDecisions() {
         XCTAssertEqual(
@@ -369,5 +371,107 @@ final class BluetoothOperationGuardTests: XCTestCase {
             finalStatus,
             "Bluetooth is turned off. Turn on Bluetooth and try again."
         )
+    }
+
+    func testConnectSucceedsWhenOpenConnectionReturnsConnectionAlreadyExistsAndDeviceIsConnected() async {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let device = MockBluetoothDeviceController(address: sampleAddress, connected: false, paired: true)
+        let errorCode = connectionAlreadyExists
+        device.openHandler = { _ in
+            device.connected = true
+            return errorCode
+        }
+
+        let finishedExp = expectation(description: "connect succeeds when device is already connected")
+        var finalNotification: (String, Bool)?
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in device },
+            onStatusChange: { text, notify in
+                if notify {
+                    finalNotification = (text, notify)
+                    finishedExp.fulfill()
+                }
+            }
+        )
+
+        manager.connect(sampleAddress)
+
+        await fulfillment(of: [finishedExp], timeout: 2.0)
+
+        XCTAssertEqual(device.openCalls.count, 1)
+        XCTAssertEqual(device.unpairCallCount, 0)
+        XCTAssertTrue(manager.busy.isEmpty)
+        XCTAssertEqual(finalNotification?.0, "Connected Keychron K2")
+        XCTAssertEqual(finalNotification?.1, true)
+        XCTAssertEqual(manager.status, "Connected Keychron K2")
+    }
+
+    func testConnectFailsWhenOpenConnectionReturnsNonSuccessAndDeviceRemainsDisconnected() async {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let device = MockBluetoothDeviceController(address: sampleAddress, connected: false, paired: true)
+        let errorCode = connectionAlreadyExists
+        device.openHandler = { _ in errorCode }
+
+        let finishedExp = expectation(description: "connect fails when device is not connected")
+        var finalStatus: String?
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in device },
+            onStatusChange: { text, notify in
+                if notify {
+                    finalStatus = text
+                    finishedExp.fulfill()
+                }
+            }
+        )
+
+        manager.connect(sampleAddress)
+
+        await fulfillment(of: [finishedExp], timeout: 2.0)
+
+        XCTAssertEqual(device.openCalls.count, 1)
+        XCTAssertTrue(manager.busy.isEmpty)
+        XCTAssertEqual(finalStatus, "Could not connect (0x0000000B)")
+        XCTAssertEqual(manager.status, "Could not connect (0x0000000B)")
+    }
+
+    func testGrabSucceedsWithoutUnpairingWhenOpenConnectionReturnsConnectionAlreadyExistsAndDeviceIsConnected() async {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let device = MockBluetoothDeviceController(address: sampleAddress, connected: false, paired: true)
+        let errorCode = connectionAlreadyExists
+        device.openHandler = { _ in
+            device.connected = true
+            return errorCode
+        }
+
+        let finishedExp = expectation(description: "grab succeeds without unpairing when device connects concurrently")
+        var finalNotification: (String, Bool)?
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in device },
+            onStatusChange: { text, notify in
+                if notify {
+                    finalNotification = (text, notify)
+                    finishedExp.fulfill()
+                }
+            }
+        )
+
+        manager.grab(sampleAddress)
+
+        await fulfillment(of: [finishedExp], timeout: 2.0)
+
+        XCTAssertEqual(device.openCalls.count, 1)
+        XCTAssertEqual(device.unpairCallCount, 0)
+        XCTAssertTrue(device.pairCalls.isEmpty)
+        XCTAssertTrue(device.paired)
+        XCTAssertTrue(manager.busy.isEmpty)
+        XCTAssertEqual(finalNotification?.0, "Connected Keychron K2")
+        XCTAssertEqual(finalNotification?.1, true)
+        XCTAssertEqual(manager.status, "Connected Keychron K2")
     }
 }

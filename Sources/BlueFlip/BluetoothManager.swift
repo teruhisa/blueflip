@@ -385,7 +385,9 @@ final class BluetoothManager: NSObject, ObservableObject {
     func connect(_ address: String) {
         run(address, "Connecting") { [self] device in
             let r = await device.openConnection(timeout: 10)
-            if r != kIOReturnSuccess { throw BTError("Could not connect (\(hex(r)))") }
+            guard r == kIOReturnSuccess || device.isConnected() else {
+                throw BTError("Could not connect (\(hex(r)))")
+            }
             return "Connected \(name(device))"
         }
     }
@@ -414,7 +416,7 @@ final class BluetoothManager: NSObject, ObservableObject {
             if device.isConnected() { return "\(name(device)) is already connected" }
 
             if device.isPaired() {
-                if await device.openConnection(timeout: 6) == kIOReturnSuccess {
+                if await device.openConnection(timeout: 6) == kIOReturnSuccess || device.isConnected() {
                     return "Connected \(name(device))"
                 }
                 // Re-check Bluetooth power before destroying an existing bond.
