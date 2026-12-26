@@ -5,10 +5,14 @@ struct MenuView: View {
     @EnvironmentObject var bt: BluetoothManager
     @EnvironmentObject var updater: AppUpdater
     @ObservedObject private var hotKeys = HotKeyCenter.shared
-    @State private var categoryCollapseOverrides: [DeviceCategory: Bool] = [:]
+    @State private var categoryCollapseOverrides: [DeviceCategory: Bool] = CategoryCollapseStore.load()
     @State private var deviceListContentHeight: CGFloat = 0
     @State private var showHidden = false
-    @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
+    @State private var loginItem = LoginItemState(status: SMAppService.mainApp.status)
+
+    private static let loginItemsSettingsURL = URL(
+        string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
+    )
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -50,15 +54,37 @@ struct MenuView: View {
                 }
 
                 HStack {
-                    Toggle("Launch at login", isOn: $launchAtLogin)
-                        .toggleStyle(.checkbox)
-                        .onChange(of: launchAtLogin) { _, on in
-                            do { on ? try SMAppService.mainApp.register() : try SMAppService.mainApp.unregister() }
-                            catch { launchAtLogin = SMAppService.mainApp.status == .enabled }
-                        }
+                    Toggle("Launch at login", isOn: Binding(
+                        get: { loginItem.isEnabled },
+                        set: { setLaunchAtLogin($0) }
+                    ))
+                    .toggleStyle(.checkbox)
                     Spacer()
                     Button("Refresh") { bt.refresh() }
                     Button("Quit") { NSApp.terminate(nil) }
+                }
+
+                if loginItem.needsApproval {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text("Approve BlueFlip in System Settings → General → Login Items")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button("Open…") {
+                            if let url = Self.loginItemsSettingsURL {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                        .font(.caption2)
+                        .buttonStyle(.link)
+                    }
+                }
+
+                if let errorMessage = loginItem.errorMessage {
+                    Text(errorMessage)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 Divider()
@@ -94,7 +120,28 @@ struct MenuView: View {
         }
         .padding(12)
         .frame(width: 416)
-        .onAppear { bt.refresh() }
+        .onAppear {
+            bt.refresh()
+            loginItem.refresh(status: SMAppService.mainApp.status)
+        }
+    }
+
+    private func setLaunchAtLogin(_ enabled: Bool) {
+        var caughtError: Error?
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            caughtError = error
+        }
+        loginItem.applyUpdate(
+            targetEnabled: enabled,
+            resultingStatus: SMAppService.mainApp.status,
+            error: caughtError
+        )
     }
 
     private var scrollableDeviceList: some View {
@@ -184,6 +231,7 @@ struct MenuView: View {
                     for: bt.groupedDevices,
                     userOverrides: categoryCollapseOverrides
                 )
+                CategoryCollapseStore.save(categoryCollapseOverrides)
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: collapsed ? "chevron.right" : "chevron.down")
@@ -349,5 +397,54 @@ private struct DeviceListContentHeightKey: PreferenceKey {
 
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
         value = max(value, nextValue())
+    }
+}
+
+/// Pure state model for the "Launch at login" toggle and its inline status/error messaging.
+struct LoginItemState: Equatable {
+    var isEnabled: Bool
+    var needsApproval: Bool
+    var errorMessage: String?
+    private var failedTarget: Bool?
+
+    init(status: SMAppService.Status) {
+        self.isEnabled = (status == .enabled)
+        self.needsApproval = (status == .requiresApproval)
+        self.errorMessage = nil
+        self.failedTarget = nil
+    }
+
+    mutating func refresh(status: SMAppService.Status) {
+        isEnabled = (status == .enabled)
+        needsApproval = (status == .requiresApproval)
+        if let failedTarget, failedTarget == isEnabled {
+            errorMessage = nil
+            self.failedTarget = nil
+        } else if status == .requiresApproval {
+            errorMessage = nil
+            failedTarget = nil
+        }
+    }
+
+    mutating func applyUpdate(
+        targetEnabled: Bool,
+        resultingStatus: SMAppService.Status,
+        error: Error?
+    ) {
+        isEnabled = (resultingStatus == .enabled)
+        needsApproval = (resultingStatus == .requiresApproval)
+
+        if let error {
+            if targetEnabled && resultingStatus == .requiresApproval {
+                errorMessage = nil
+                failedTarget = nil
+            } else {
+                errorMessage = "Couldn't update Login Item: \(error.localizedDescription)"
+                failedTarget = targetEnabled
+            }
+        } else {
+            errorMessage = nil
+            failedTarget = nil
+        }
     }
 }

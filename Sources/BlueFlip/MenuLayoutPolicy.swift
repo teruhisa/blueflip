@@ -79,3 +79,30 @@ enum MenuLayoutPolicy {
         return min(ceil(contentHeight), maxDeviceListHeight)
     }
 }
+
+/// Persists manual category collapse/expand overrides across popover rebuilds and app restarts.
+enum CategoryCollapseStore {
+    static let defaultsKey = "categoryCollapseOverrides"
+
+    static func load(from defaults: UserDefaults = .standard) -> [DeviceCategory: Bool] {
+        guard let rawDict = defaults.dictionary(forKey: defaultsKey) else {
+            return [:]
+        }
+
+        var overrides: [DeviceCategory: Bool] = [:]
+        for (rawKey, rawValue) in rawDict {
+            guard let category = DeviceCategory(rawValue: rawKey),
+                  let number = rawValue as? NSNumber,
+                  CFGetTypeID(number) == CFBooleanGetTypeID() else {
+                continue
+            }
+            overrides[category] = number.boolValue
+        }
+        return overrides
+    }
+
+    static func save(_ overrides: [DeviceCategory: Bool], to defaults: UserDefaults = .standard) {
+        let rawDict = Dictionary(uniqueKeysWithValues: overrides.map { ($0.key.rawValue, $0.value) })
+        defaults.set(rawDict, forKey: defaultsKey)
+    }
+}

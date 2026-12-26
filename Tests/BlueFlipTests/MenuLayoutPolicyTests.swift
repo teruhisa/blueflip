@@ -1,4 +1,5 @@
 import CoreGraphics
+import ServiceManagement
 import XCTest
 @testable import BlueFlip
 
@@ -248,5 +249,168 @@ final class MenuLayoutPolicyTests: XCTestCase {
             MenuLayoutPolicy.clampedDeviceListHeight(for: 920),
             MenuLayoutPolicy.maxDeviceListHeight
         )
+    }
+
+    // MARK: - CategoryCollapseStore
+
+    private func makeIsolatedDefaults() -> (UserDefaults, String) {
+        let suiteName = "com.blueflip.tests.categoryCollapse.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        return (defaults, suiteName)
+    }
+
+    func testCategoryCollapseStoreRoundTripPersistence() {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Fresh defaults returns empty dictionary.
+        XCTAssertEqual(CategoryCollapseStore.load(from: defaults), [:])
+
+        // Save mixed collapsed (true) and expanded (false) overrides across categories.
+        let saved: [DeviceCategory: Bool] = [
+            .input: true,
+            .audio: false,
+            .devices: false,
+            .other: true,
+        ]
+        CategoryCollapseStore.save(saved, to: defaults)
+        XCTAssertEqual(CategoryCollapseStore.load(from: defaults), saved)
+
+        // Overwrite with a subset and verify removed keys do not linger.
+        let updated: [DeviceCategory: Bool] = [.devices: false]
+        CategoryCollapseStore.save(updated, to: defaults)
+        XCTAssertEqual(CategoryCollapseStore.load(from: defaults), updated)
+
+        // Overwrite with empty dictionary.
+        CategoryCollapseStore.save([:], to: defaults)
+        XCTAssertEqual(CategoryCollapseStore.load(from: defaults), [:])
+    }
+
+    func testCategoryCollapseStoreIgnoresInvalidKeysAndNonBoolValues() {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(
+            [
+                "input": true,
+                "devices": false,
+                "unknownCategory": true,
+                "": false,
+                "INPUT": true,
+                "audio": "true",
+                "other": 1,
+            ] as [String: Any],
+            forKey: CategoryCollapseStore.defaultsKey
+        )
+
+        XCTAssertEqual(
+            CategoryCollapseStore.load(from: defaults),
+            [.input: true, .devices: false]
+        )
+
+        // Non-dictionary corrupted value fails gracefully to empty dictionary.
+        defaults.set(["input", "audio"], forKey: CategoryCollapseStore.defaultsKey)
+        XCTAssertEqual(CategoryCollapseStore.load(from: defaults), [:])
+    }
+
+    // MARK: - LoginItemState
+
+    private enum TestLoginItemError: LocalizedError {
+        case denied
+
+        var errorDescription: String? { "Operation not permitted" }
+    }
+
+    func testLoginItemStateRefreshesExternalStatusChanges() {
+        var state = LoginItemState(status: .notRegistered)
+        XCTAssertFalse(state.isEnabled)
+        XCTAssertFalse(state.needsApproval)
+        XCTAssertNil(state.errorMessage)
+
+        state.refresh(status: .enabled)
+        XCTAssertTrue(state.isEnabled)
+        XCTAssertFalse(state.needsApproval)
+
+        state.refresh(status: .requiresApproval)
+        XCTAssertFalse(state.isEnabled)
+        XCTAssertTrue(state.needsApproval)
+
+        state.refresh(status: .notRegistered)
+        XCTAssertFalse(state.isEnabled)
+        XCTAssertFalse(state.needsApproval)
+    }
+
+    func testLoginItemStateSurfacesRequiresApprovalAndClearsWhenApproved() {
+        var state = LoginItemState(status: .notRegistered)
+
+        state.applyUpdate(targetEnabled: true, resultingStatus: .requiresApproval, error: nil)
+        XCTAssertFalse(state.isEnabled)
+        XCTAssertTrue(state.needsApproval)
+        XCTAssertNil(state.errorMessage)
+
+        // User approves BlueFlip in System Settings and reopens the menu.
+        state.refresh(status: .enabled)
+        XCTAssertTrue(state.isEnabled)
+        XCTAssertFalse(state.needsApproval)
+        XCTAssertNil(state.errorMessage)
+    }
+
+    func testLoginItemStateSurfacesErrorAndClearsWhenResolvedOnRefresh() {
+        var state = LoginItemState(status: .notRegistered)
+
+        // Enable fails: toggle resets to actual status (false) and error is surfaced.
+        state.applyUpdate(
+            targetEnabled: true,
+            resultingStatus: .notRegistered,
+            error: TestLoginItemError.denied
+        )
+        XCTAssertFalse(state.isEnabled)
+        XCTAssertFalse(state.needsApproval)
+        XCTAssertEqual(state.errorMessage, "Couldn't update Login Item: Operation not permitted")
+
+        // Reopening while still not registered keeps the error visible.
+        state.refresh(status: .notRegistered)
+        XCTAssertEqual(state.errorMessage, "Couldn't update Login Item: Operation not permitted")
+
+        // Enabling in System Settings resolves the error on next appear.
+        state.refresh(status: .enabled)
+        XCTAssertTrue(state.isEnabled)
+        XCTAssertNil(state.errorMessage)
+
+        // Disable fails: toggle resets to true and error is surfaced until disabled externally.
+        state.applyUpdate(
+            targetEnabled: false,
+            resultingStatus: .enabled,
+            error: TestLoginItemError.denied
+        )
+        XCTAssertTrue(state.isEnabled)
+        XCTAssertEqual(state.errorMessage, "Couldn't update Login Item: Operation not permitted")
+
+        state.refresh(status: .notRegistered)
+        XCTAssertFalse(state.isEnabled)
+        XCTAssertNil(state.errorMessage)
+    }
+
+    func testLoginItemStateRegisterErrorWithRequiresApprovalShowsApprovalGuidance() {
+        var state = LoginItemState(status: .requiresApproval)
+
+        state.applyUpdate(
+            targetEnabled: true,
+            resultingStatus: .requiresApproval,
+            error: TestLoginItemError.denied
+        )
+        XCTAssertFalse(state.isEnabled)
+        XCTAssertTrue(state.needsApproval)
+        XCTAssertNil(state.errorMessage)
+
+        // Unregister failure while requiresApproval still surfaces the error.
+        state.applyUpdate(
+            targetEnabled: false,
+            resultingStatus: .requiresApproval,
+            error: TestLoginItemError.denied
+        )
+        XCTAssertFalse(state.isEnabled)
+        XCTAssertTrue(state.needsApproval)
+        XCTAssertEqual(state.errorMessage, "Couldn't update Login Item: Operation not permitted")
     }
 }
