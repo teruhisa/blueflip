@@ -146,12 +146,14 @@ final class ConnectionWaiter: NSObject {
         Self.activeWaiters.remove(self)
     }
 
-    private static func pageTimeout(for timeout: TimeInterval) -> BluetoothHCIPageTimeout {
+    /// Converts a timeout in seconds to HCI baseband slots (0.625 ms per slot, matching
+    /// `BluetoothGetSlotsFromSeconds` / `kDefaultPageTimeout = 0x2710` in `<IOBluetooth/Bluetooth.h>`).
+    nonisolated static func pageTimeout(for timeout: TimeInterval) -> BluetoothHCIPageTimeout {
         guard timeout.isFinite, timeout > 0 else {
             return BluetoothHCIPageTimeout(kDefaultPageTimeout.rawValue)
         }
-        let clampedMs = min(Double(UInt16.max), max(1.0, (timeout * 1000.0).rounded()))
-        return BluetoothHCIPageTimeout(clampedMs)
+        let clampedSlots = min(Double(UInt16.max), max(1.0, (timeout / 0.000625).rounded()))
+        return BluetoothHCIPageTimeout(clampedSlots)
     }
 
     static func open(_ device: IOBluetoothDevice, timeout: TimeInterval) async -> IOReturn {
