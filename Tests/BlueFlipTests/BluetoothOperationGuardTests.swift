@@ -1254,6 +1254,144 @@ final class BluetoothOperationGuardTests: XCTestCase {
             "All paired devices are hidden"
         )
     }
+
+    func testSetPrimaryRememberedPromotesSecondaryDevicePreservesOrderAndUpdatesHotkeyTarget() async {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let addrA = "11-22-33-44-55-66"
+        let addrB = "22-33-44-55-66-77"
+        let addrC = "33-44-55-66-77-88"
+
+        let deviceA = MockBluetoothDeviceController(address: addrA, name: "Keychron K2", connected: false, paired: true)
+        let deviceB = MockBluetoothDeviceController(address: addrB, name: "MX Master 3S", connected: false, paired: true)
+        let deviceC = MockBluetoothDeviceController(address: addrC, name: "AirPods Pro", connected: false, paired: true)
+        deviceC.openHandler = { _ in
+            deviceC.connected = true
+            return kIOReturnSuccess
+        }
+
+        let devicesByAddress: [String: MockBluetoothDeviceController] = [
+            addrA: deviceA,
+            addrB: deviceB,
+            addrC: deviceC,
+        ]
+        var requestedAddresses: [String] = []
+        var statusEvents: [(String, Bool)] = []
+        var pendingNotifyExp: XCTestExpectation?
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { address in
+                requestedAddresses.append(address)
+                return devicesByAddress[address]
+            },
+            remembered: [
+                RememberedDevice(address: addrA, name: "Keychron K2", category: .input, symbolName: "keyboard"),
+                RememberedDevice(address: addrB, name: "MX Master 3S", category: .input, symbolName: "computermouse"),
+                RememberedDevice(address: addrC, name: "AirPods Pro", category: .audio, symbolName: "airpodspro"),
+            ],
+            onStatusChange: { text, notify in
+                statusEvents.append((text, notify))
+                if notify {
+                    pendingNotifyExp?.fulfill()
+                }
+            }
+        )
+
+        XCTAssertEqual(manager.primaryRememberedName, "Keychron K2")
+
+        // Promote index 2 using uppercase colon-delimited MAC format
+        manager.setPrimaryRemembered("33:44:55:66:77:88")
+
+        XCTAssertEqual(manager.remembered.map(\.address), [addrC, addrA, addrB])
+        XCTAssertEqual(manager.primaryRememberedName, "AirPods Pro")
+        XCTAssertEqual(manager.status, "Hotkeys now target AirPods Pro")
+        XCTAssertEqual(statusEvents.count, 1)
+        XCTAssertEqual(statusEvents[0].0, "Hotkeys now target AirPods Pro")
+        XCTAssertFalse(statusEvents[0].1)
+
+        let allGrouped = manager.groupedDevices.flatMap(\.devices)
+        XCTAssertEqual(allGrouped.first { $0.address == addrC }?.isPrimarySwitchable, true)
+        XCTAssertEqual(allGrouped.first { $0.address == addrA }?.isPrimarySwitchable, false)
+        XCTAssertEqual(allGrouped.first { $0.address == addrB }?.isPrimarySwitchable, false)
+
+        // grabPrimary() now targets the promoted device C
+        let grabExp = expectation(description: "grabPrimary targets promoted device")
+        pendingNotifyExp = grabExp
+        manager.grabPrimary()
+        await fulfillment(of: [grabExp], timeout: 2.0)
+
+        XCTAssertEqual(requestedAddresses, [addrC])
+        XCTAssertEqual(deviceC.openCalls.count, 1)
+        XCTAssertTrue(deviceA.openCalls.isEmpty)
+        XCTAssertTrue(deviceB.openCalls.isEmpty)
+        XCTAssertEqual(manager.status, "Connected AirPods Pro")
+
+        // releasePrimary() also targets the promoted device C
+        let releaseExp = expectation(description: "releasePrimary targets promoted device")
+        pendingNotifyExp = releaseExp
+        manager.releasePrimary()
+        await fulfillment(of: [releaseExp], timeout: 2.0)
+
+        XCTAssertEqual(requestedAddresses, [addrC, addrC])
+        XCTAssertEqual(deviceC.closeCallCount, 1)
+        XCTAssertEqual(deviceC.unpairCallCount, 1)
+        XCTAssertEqual(deviceA.unpairCallCount, 0)
+        XCTAssertEqual(deviceB.unpairCallCount, 0)
+        XCTAssertEqual(manager.status, "Released AirPods Pro — grab it on the other Mac")
+    }
+
+    func testSetPrimaryRememberedIsNoOpForAlreadyPrimaryUnknownOrInvalidAddress() {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let addrA = "11-22-33-44-55-66"
+        let addrB = "22-33-44-55-66-77"
+        var statusEvents: [(String, Bool)] = []
+
+        let emptyManager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in nil }
+        )
+        XCTAssertNil(emptyManager.primaryRememberedName)
+        emptyManager.setPrimaryRemembered(addrA)
+        XCTAssertTrue(emptyManager.remembered.isEmpty)
+        XCTAssertTrue(emptyManager.status.isEmpty)
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in nil },
+            remembered: [
+                RememberedDevice(address: addrA, name: "Keychron K2"),
+                RememberedDevice(address: addrB, name: "MX Master 3S"),
+            ],
+            onStatusChange: { text, notify in
+                statusEvents.append((text, notify))
+            }
+        )
+
+        var changeCount = 0
+        let cancellable = manager.objectWillChange.sink {
+            changeCount += 1
+        }
+        defer { cancellable.cancel() }
+
+        // Already primary (canonical and uppercase/colon), unknown valid MAC, malformed, and empty
+        manager.setPrimaryRemembered(addrA)
+        manager.setPrimaryRemembered("11:22:33:44:55:66")
+        manager.setPrimaryRemembered("99-88-77-66-55-44")
+        manager.setPrimaryRemembered("not-a-mac")
+        manager.setPrimaryRemembered("")
+
+        XCTAssertEqual(manager.remembered.map(\.address), [addrA, addrB])
+        XCTAssertEqual(manager.primaryRememberedName, "Keychron K2")
+        XCTAssertEqual(changeCount, 0)
+        XCTAssertTrue(manager.status.isEmpty)
+        XCTAssertTrue(statusEvents.isEmpty)
+
+        // Forgetting the primary advances primaryRememberedName to the next starred device
+        manager.forget(addrA)
+        XCTAssertEqual(manager.primaryRememberedName, "MX Master 3S")
+        manager.forget(addrB)
+        XCTAssertNil(manager.primaryRememberedName)
+    }
 }
 
 @MainActor

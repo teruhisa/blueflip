@@ -32,8 +32,9 @@ struct MenuView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(bt.remembered.isEmpty
                      ? "Star (☆) a device to enable Grab/Release & hotkeys"
-                     : "⌃⌥⌘G grab · ⌃⌥⌘R release (first ★ device)")
+                     : "⌃⌥⌘G grab · ⌃⌥⌘R release → \(bt.primaryRememberedName ?? "first ★ device")")
                     .font(.caption2).foregroundStyle(.tertiary)
+                    .lineLimit(1)
 
                 if !hotKeys.failedShortcuts.isEmpty {
                     Text("Shortcut unavailable: \(hotKeys.failedShortcuts.joined(separator: ", ")) (used by another app)")
@@ -334,9 +335,12 @@ struct MenuView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .frame(width: 14)
-                    Text(d.name + (d.isPrimarySwitchable ? "  ⌨︎" : ""))
+                    Text(d.name)
                         .lineLimit(1)
                         .help(d.name)
+                    if d.isSwitchable {
+                        hotkeyTargetControl(for: d)
+                    }
                 }
                 if let subtitle = rowSubtitle(d, probing: probing) {
                     Text(subtitle)
@@ -383,6 +387,47 @@ struct MenuView: View {
                 .help("Hide device")
                 .accessibilityLabel("Hide \(d.name)")
             }
+        }
+    }
+
+    @ViewBuilder
+    private func hotkeyTargetControl(for d: ManagedDevice) -> some View {
+        if d.isPrimarySwitchable {
+            Image(systemName: "command")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(Color.accentColor.opacity(0.2), in: RoundedRectangle(cornerRadius: 4))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4)
+                        .strokeBorder(Color.accentColor.opacity(0.45), lineWidth: 0.75)
+                )
+                .fixedSize()
+                .layoutPriority(1)
+                .help("Primary hotkey target (⌃⌥⌘G grab · ⌃⌥⌘R release)")
+                .accessibilityLabel("Primary hotkey target")
+        } else if bt.remembered.count > 1 {
+            Button {
+                bt.setPrimaryRemembered(d.address)
+            } label: {
+                Image(systemName: "command")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 4))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 4)
+                            .strokeBorder(Color.secondary.opacity(0.3), lineWidth: 0.75)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 4))
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .layoutPriority(1)
+            .help("Set as hotkey target (⌃⌥⌘G / ⌃⌥⌘R)")
+            .accessibilityLabel("Set \(d.name) as hotkey target")
         }
     }
 

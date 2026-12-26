@@ -577,6 +577,8 @@ final class BluetoothManager: NSObject, ObservableObject {
 
     // MARK: - Remembered list
 
+    var primaryRememberedName: String? { remembered.first?.name }
+
     func remember(address: String, name: String) {
         guard let addr = normalizeAddress(address), !isRemembered(addr) else { return }
         let live = info(for: addr)
@@ -600,6 +602,21 @@ final class BluetoothManager: NSObject, ObservableObject {
         if liveHardwareEnabled {
             RememberedStore.save(remembered)
         }
+    }
+
+    func setPrimaryRemembered(_ address: String) {
+        guard let addr = normalizeAddress(address),
+              let index = remembered.firstIndex(where: { canonicalAddress($0.address) == addr }),
+              index != 0
+        else { return }
+        var updated = remembered
+        let item = updated.remove(at: index)
+        updated.insert(item, at: 0)
+        remembered = updated
+        if liveHardwareEnabled {
+            RememberedStore.save(remembered)
+        }
+        setStatus("Hotkeys now target \(item.name)", notify: false)
     }
 
     // MARK: - Actions
