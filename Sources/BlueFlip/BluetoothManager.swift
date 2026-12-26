@@ -1,3 +1,4 @@
+import CoreBluetooth
 import Foundation
 import IOBluetooth
 import UserNotifications
@@ -24,6 +25,45 @@ struct IOBluetoothPowerChecker: BluetoothPowerChecking {
         guard let controller = IOBluetoothHostController.default() else { return false }
         return controller.powerState == kBluetoothHCIPowerStateON
     }
+}
+
+/// High-level Bluetooth availability state surfaced to the UI.
+enum BluetoothAccessState: Equatable {
+    case ready
+    case poweredOff
+    case permissionDenied
+
+    static func resolve(isBluetoothPoweredOn: Bool, isPermissionDenied: Bool) -> BluetoothAccessState {
+        if isPermissionDenied {
+            return .permissionDenied
+        }
+        if !isBluetoothPoweredOn {
+            return .poweredOff
+        }
+        return .ready
+    }
+}
+
+/// Abstracts Bluetooth TCC authorization state so access-state logic is testable without prompts.
+@MainActor
+protocol BluetoothAuthorizationChecking {
+    var isBluetoothPermissionDenied: Bool { get }
+}
+
+@MainActor
+struct CoreBluetoothAuthorizationChecker: BluetoothAuthorizationChecking {
+    static func isDenied(_ authorization: CBManagerAuthorization) -> Bool {
+        authorization == .denied || authorization == .restricted
+    }
+
+    var isBluetoothPermissionDenied: Bool {
+        Self.isDenied(CBManager.authorization)
+    }
+}
+
+@MainActor
+struct AlwaysAllowedBluetoothAuthorizationChecker: BluetoothAuthorizationChecking {
+    var isBluetoothPermissionDenied: Bool { false }
 }
 
 /// Pure decision helper for guarding Bluetooth operations against a powered-off host radio.
@@ -103,6 +143,7 @@ final class BluetoothManager: NSObject, ObservableObject {
     @Published private(set) var wakeProbing: Set<String> = []
     @Published private(set) var busy: Set<String> = []
     @Published private(set) var status: String = ""
+    @Published private(set) var bluetoothAccessState: BluetoothAccessState
 
     private var timer: Timer?
     private var connectNote: IOBluetoothUserNotification?
@@ -112,6 +153,7 @@ final class BluetoothManager: NSObject, ObservableObject {
     private let wakeAutoConnector: WakeAutoConnector
     private let isMacActiveOverride: (@MainActor () -> Bool)?
     private let powerChecker: BluetoothPowerChecking
+    private let authorizationChecker: BluetoothAuthorizationChecking
     private let deviceProvider: @MainActor (String) -> (any BluetoothDeviceControlling)?
     private let pairedDevicesProvider: (@MainActor () -> [DeviceInfo])?
     private let disconnectNotificationRegistrar: (@MainActor (String) -> Bool)?
@@ -135,7 +177,14 @@ final class BluetoothManager: NSObject, ObservableObject {
         self.autoConnectAddresses = prefs.deviceAddresses
         self.wakeAutoConnector = WakeAutoConnector()
         self.isMacActiveOverride = nil
-        self.powerChecker = IOBluetoothPowerChecker()
+        let powerChecker = IOBluetoothPowerChecker()
+        let authorizationChecker = CoreBluetoothAuthorizationChecker()
+        self.powerChecker = powerChecker
+        self.authorizationChecker = authorizationChecker
+        self.bluetoothAccessState = BluetoothAccessState.resolve(
+            isBluetoothPoweredOn: powerChecker.isBluetoothPoweredOn,
+            isPermissionDenied: authorizationChecker.isBluetoothPermissionDenied
+        )
         self.deviceProvider = { address in
             IOBluetoothDevice(addressString: address).map(IOBluetoothDeviceController.init)
         }
@@ -159,6 +208,7 @@ final class BluetoothManager: NSObject, ObservableObject {
 
     init(
         powerChecker: BluetoothPowerChecking,
+        authorizationChecker: BluetoothAuthorizationChecking? = nil,
         deviceProvider: @escaping @MainActor (String) -> (any BluetoothDeviceControlling)?,
         pairedDevicesProvider: @escaping @MainActor () -> [DeviceInfo] = { [] },
         disconnectNotificationRegistrar: (@MainActor (String) -> Bool)? = nil,
@@ -181,7 +231,13 @@ final class BluetoothManager: NSObject, ObservableObject {
         self.autoConnectAddresses = Set(autoConnectAddresses.compactMap { normalizeAddress($0) })
         self.wakeAutoConnector = wakeAutoConnector ?? WakeAutoConnector()
         self.isMacActiveOverride = isMacActive
+        let resolvedAuthorizationChecker = authorizationChecker ?? AlwaysAllowedBluetoothAuthorizationChecker()
         self.powerChecker = powerChecker
+        self.authorizationChecker = resolvedAuthorizationChecker
+        self.bluetoothAccessState = BluetoothAccessState.resolve(
+            isBluetoothPoweredOn: powerChecker.isBluetoothPoweredOn,
+            isPermissionDenied: resolvedAuthorizationChecker.isBluetoothPermissionDenied
+        )
         self.deviceProvider = deviceProvider
         self.pairedDevicesProvider = pairedDevicesProvider
         self.disconnectNotificationRegistrar = disconnectNotificationRegistrar
@@ -267,6 +323,14 @@ final class BluetoothManager: NSObject, ObservableObject {
     // MARK: - State
 
     func refresh() {
+        let newAccessState = BluetoothAccessState.resolve(
+            isBluetoothPoweredOn: isBluetoothPoweredOn,
+            isPermissionDenied: authorizationChecker.isBluetoothPermissionDenied
+        )
+        if newAccessState != bluetoothAccessState {
+            bluetoothAccessState = newAccessState
+        }
+
         let mapped: [DeviceInfo]
         let liveConnectedDevices: [String: IOBluetoothDevice]
 

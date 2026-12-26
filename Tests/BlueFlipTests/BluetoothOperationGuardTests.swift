@@ -1,4 +1,5 @@
 import Combine
+import CoreBluetooth
 import Foundation
 import IOBluetooth
 import XCTest
@@ -10,6 +11,15 @@ private final class MockBluetoothPowerChecker: BluetoothPowerChecking {
 
     init(isBluetoothPoweredOn: Bool) {
         self.isBluetoothPoweredOn = isBluetoothPoweredOn
+    }
+}
+
+@MainActor
+private final class MockBluetoothAuthorizationChecker: BluetoothAuthorizationChecking {
+    var isBluetoothPermissionDenied: Bool
+
+    init(isBluetoothPermissionDenied: Bool) {
+        self.isBluetoothPermissionDenied = isBluetoothPermissionDenied
     }
 }
 
@@ -1083,6 +1093,166 @@ final class BluetoothOperationGuardTests: XCTestCase {
         XCTAssertEqual(pairedDisabled.symbolName, "bolt")
         XCTAssertEqual(pairedDisabled.tone, .muted)
         XCTAssertEqual(pairedDisabled.helpText, "Auto-connect when Mac opens")
+    }
+
+    func testBluetoothAccessStatePureResolutionAndAuthorizationMapping() {
+        XCTAssertEqual(
+            BluetoothAccessState.resolve(isBluetoothPoweredOn: true, isPermissionDenied: false),
+            .ready
+        )
+        XCTAssertEqual(
+            BluetoothAccessState.resolve(isBluetoothPoweredOn: false, isPermissionDenied: false),
+            .poweredOff
+        )
+        XCTAssertEqual(
+            BluetoothAccessState.resolve(isBluetoothPoweredOn: true, isPermissionDenied: true),
+            .permissionDenied
+        )
+        // Permission denied takes precedence even when the Bluetooth radio is also off.
+        XCTAssertEqual(
+            BluetoothAccessState.resolve(isBluetoothPoweredOn: false, isPermissionDenied: true),
+            .permissionDenied
+        )
+
+        XCTAssertTrue(CoreBluetoothAuthorizationChecker.isDenied(.denied))
+        XCTAssertTrue(CoreBluetoothAuthorizationChecker.isDenied(.restricted))
+        XCTAssertFalse(CoreBluetoothAuthorizationChecker.isDenied(.allowedAlways))
+        XCTAssertFalse(CoreBluetoothAuthorizationChecker.isDenied(.notDetermined))
+    }
+
+    func testBluetoothAccessStateUpdatesOnRefreshWithoutSpuriousObjectWillChange() {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let auth = MockBluetoothAuthorizationChecker(isBluetoothPermissionDenied: false)
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            authorizationChecker: auth,
+            deviceProvider: { _ in nil }
+        )
+
+        XCTAssertEqual(manager.bluetoothAccessState, .ready)
+        XCTAssertTrue(manager.isBluetoothPoweredOn)
+
+        var changeCount = 0
+        let cancellable = manager.objectWillChange.sink {
+            changeCount += 1
+        }
+        defer { cancellable.cancel() }
+
+        // Repeated idle refreshes while ready emit zero objectWillChange events.
+        manager.refresh()
+        manager.refresh()
+        XCTAssertEqual(changeCount, 0)
+        XCTAssertEqual(manager.bluetoothAccessState, .ready)
+
+        // Radio powers off -> transitions to .poweredOff with exactly one emission.
+        power.isBluetoothPoweredOn = false
+        manager.refresh()
+        XCTAssertEqual(manager.bluetoothAccessState, .poweredOff)
+        XCTAssertFalse(manager.isBluetoothPoweredOn)
+        XCTAssertEqual(changeCount, 1)
+
+        // Repeated refreshes while powered off emit nothing.
+        manager.refresh()
+        manager.refresh()
+        XCTAssertEqual(changeCount, 1)
+
+        // Permission becomes denied while radio is still off -> .permissionDenied takes precedence.
+        auth.isBluetoothPermissionDenied = true
+        manager.refresh()
+        XCTAssertEqual(manager.bluetoothAccessState, .permissionDenied)
+        XCTAssertEqual(changeCount, 2)
+
+        // Turning Bluetooth back on while still denied keeps .permissionDenied with no spurious emission.
+        power.isBluetoothPoweredOn = true
+        manager.refresh()
+        XCTAssertEqual(manager.bluetoothAccessState, .permissionDenied)
+        XCTAssertTrue(manager.isBluetoothPoweredOn)
+        XCTAssertEqual(changeCount, 2)
+
+        // Restoring permission while powered on returns to .ready.
+        auth.isBluetoothPermissionDenied = false
+        manager.refresh()
+        XCTAssertEqual(manager.bluetoothAccessState, .ready)
+        XCTAssertEqual(changeCount, 3)
+
+        // Denying permission while powered on transitions directly to .permissionDenied.
+        auth.isBluetoothPermissionDenied = true
+        manager.refresh()
+        XCTAssertEqual(manager.bluetoothAccessState, .permissionDenied)
+        XCTAssertEqual(changeCount, 4)
+
+        // Restoring permission while radio is off transitions to .poweredOff.
+        power.isBluetoothPoweredOn = false
+        auth.isBluetoothPermissionDenied = false
+        manager.refresh()
+        XCTAssertEqual(manager.bluetoothAccessState, .poweredOff)
+        XCTAssertEqual(changeCount, 5)
+    }
+
+    func testBluetoothAccessBannerPresentationAndEmptyDeviceListMessage() {
+        XCTAssertNil(BluetoothAccessBannerPresentation(state: .ready))
+
+        let poweredOff = BluetoothAccessBannerPresentation(state: .poweredOff)
+        XCTAssertEqual(poweredOff?.tone, .warning)
+        XCTAssertEqual(poweredOff?.symbolName, "exclamationmark.triangle.fill")
+        XCTAssertEqual(poweredOff?.title, "Bluetooth is turned off")
+        XCTAssertEqual(poweredOff?.subtitle, "Turn on Bluetooth to connect or switch devices.")
+        XCTAssertEqual(poweredOff?.actionTitle, "Settings…")
+        XCTAssertEqual(
+            poweredOff?.settingsURL?.absoluteString,
+            "x-apple.systempreferences:com.apple.BluetoothSettings"
+        )
+
+        let permissionDenied = BluetoothAccessBannerPresentation(state: .permissionDenied)
+        XCTAssertEqual(permissionDenied?.tone, .error)
+        XCTAssertEqual(permissionDenied?.symbolName, "lock.fill")
+        XCTAssertEqual(permissionDenied?.title, "Bluetooth access denied")
+        XCTAssertEqual(
+            permissionDenied?.subtitle,
+            "Allow BlueFlip in Privacy & Security → Bluetooth."
+        )
+        XCTAssertEqual(permissionDenied?.actionTitle, "Open Settings")
+        XCTAssertEqual(
+            permissionDenied?.settingsURL?.absoluteString,
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth"
+        )
+
+        XCTAssertEqual(
+            BluetoothAccessBannerPresentation.emptyDeviceListMessage(
+                accessState: .permissionDenied,
+                hasHiddenPaired: false
+            ),
+            "Paired devices cannot be listed without Bluetooth permission."
+        )
+        XCTAssertEqual(
+            BluetoothAccessBannerPresentation.emptyDeviceListMessage(
+                accessState: .permissionDenied,
+                hasHiddenPaired: true
+            ),
+            "Paired devices cannot be listed without Bluetooth permission."
+        )
+        XCTAssertEqual(
+            BluetoothAccessBannerPresentation.emptyDeviceListMessage(
+                accessState: .poweredOff,
+                hasHiddenPaired: false
+            ),
+            "No paired devices"
+        )
+        XCTAssertEqual(
+            BluetoothAccessBannerPresentation.emptyDeviceListMessage(
+                accessState: .ready,
+                hasHiddenPaired: false
+            ),
+            "No paired devices"
+        )
+        XCTAssertEqual(
+            BluetoothAccessBannerPresentation.emptyDeviceListMessage(
+                accessState: .ready,
+                hasHiddenPaired: true
+            ),
+            "All paired devices are hidden"
+        )
     }
 }
 

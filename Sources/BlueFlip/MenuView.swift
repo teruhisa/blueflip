@@ -16,6 +16,10 @@ struct MenuView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if let banner = BluetoothAccessBannerPresentation(state: bt.bluetoothAccessState) {
+                bluetoothAccessBanner(banner)
+            }
+
             scrollableDeviceList
 
             Divider()
@@ -144,6 +148,42 @@ struct MenuView: View {
         )
     }
 
+    private func bluetoothAccessBanner(_ banner: BluetoothAccessBannerPresentation) -> some View {
+        let tint: Color = banner.tone == .warning ? .orange : .red
+        let fillOpacity: Double = banner.tone == .warning ? 0.14 : 0.15
+        let borderOpacity: Double = banner.tone == .warning ? 0.35 : 0.38
+
+        return HStack(alignment: .center, spacing: 8) {
+            Image(systemName: banner.symbolName)
+                .font(.subheadline)
+                .foregroundStyle(tint)
+                .frame(width: 16)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(banner.title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Text(banner.subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 4)
+            Button(banner.actionTitle) {
+                if let url = banner.settingsURL {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(tint.opacity(fillOpacity), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(tint.opacity(borderOpacity), lineWidth: 1)
+        )
+    }
+
     private var scrollableDeviceList: some View {
         let collapsedCategories = MenuLayoutPolicy.resolvedCollapsedCategories(
             for: bt.groupedDevices,
@@ -153,8 +193,12 @@ struct MenuView: View {
         return ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 10) {
                 if bt.groupedDevices.isEmpty {
-                    Text(bt.hiddenPaired.isEmpty ? "No paired devices" : "All paired devices are hidden")
-                        .font(.caption).foregroundStyle(.secondary)
+                    Text(BluetoothAccessBannerPresentation.emptyDeviceListMessage(
+                        accessState: bt.bluetoothAccessState,
+                        hasHiddenPaired: !bt.hiddenPaired.isEmpty
+                    ))
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 } else {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(bt.groupedDevices) { group in
@@ -183,6 +227,7 @@ struct MenuView: View {
         .scrollBounceBehavior(.basedOnSize)
         .frame(height: MenuLayoutPolicy.clampedDeviceListHeight(for: deviceListContentHeight))
         .frame(maxHeight: MenuLayoutPolicy.maxDeviceListHeight)
+        .opacity(bt.bluetoothAccessState == .poweredOff ? 0.55 : 1.0)
         .onPreferenceChange(DeviceListContentHeightKey.self) { height in
             let measured = ceil(height)
             if deviceListContentHeight != measured {
@@ -280,6 +325,7 @@ struct MenuView: View {
     private func deviceRow(_ d: ManagedDevice) -> some View {
         let busy = bt.busy.contains(d.address)
         let probing = bt.wakeProbing.contains(d.address)
+        let radioOff = !bt.isBluetoothPoweredOn
         return HStack {
             statusDot(isPaired: d.isPaired, isConnected: d.isConnected)
             VStack(alignment: .leading, spacing: 0) {
@@ -302,13 +348,15 @@ struct MenuView: View {
             if busy || probing { ProgressView().controlSize(.small) }
             if d.isSwitchable {
                 Button("Grab") { bt.grab(d.address) }
-                    .disabled(busy || d.isConnected)
+                    .disabled(radioOff || busy || d.isConnected)
                 Button("Release") { bt.release(d.address) }
-                    .disabled(busy || !d.isPaired)
+                    .disabled(radioOff || busy || !d.isPaired)
             } else if d.isConnected {
-                Button("Disconnect") { bt.disconnect(d.address) }.disabled(busy)
+                Button("Disconnect") { bt.disconnect(d.address) }
+                    .disabled(radioOff || busy)
             } else {
-                Button("Connect") { bt.connect(d.address) }.disabled(busy)
+                Button("Connect") { bt.connect(d.address) }
+                    .disabled(radioOff || busy)
             }
             autoConnectButton(for: d)
             Button {
@@ -418,6 +466,59 @@ private struct DeviceListContentHeightKey: PreferenceKey {
 
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
         value = max(value, nextValue())
+    }
+}
+
+/// Pure presentation model for the top Bluetooth access alert strip.
+struct BluetoothAccessBannerPresentation: Equatable {
+    enum Tone: Equatable {
+        case warning
+        case error
+    }
+
+    static let bluetoothSettingsURL = URL(
+        string: "x-apple.systempreferences:com.apple.BluetoothSettings"
+    )
+    static let privacyBluetoothSettingsURL = URL(
+        string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth"
+    )
+
+    let tone: Tone
+    let symbolName: String
+    let title: String
+    let subtitle: String
+    let actionTitle: String
+    let settingsURL: URL?
+
+    init?(state: BluetoothAccessState) {
+        switch state {
+        case .ready:
+            return nil
+        case .poweredOff:
+            self.tone = .warning
+            self.symbolName = "exclamationmark.triangle.fill"
+            self.title = "Bluetooth is turned off"
+            self.subtitle = "Turn on Bluetooth to connect or switch devices."
+            self.actionTitle = "Settings…"
+            self.settingsURL = Self.bluetoothSettingsURL
+        case .permissionDenied:
+            self.tone = .error
+            self.symbolName = "lock.fill"
+            self.title = "Bluetooth access denied"
+            self.subtitle = "Allow BlueFlip in Privacy & Security → Bluetooth."
+            self.actionTitle = "Open Settings"
+            self.settingsURL = Self.privacyBluetoothSettingsURL
+        }
+    }
+
+    static func emptyDeviceListMessage(
+        accessState: BluetoothAccessState,
+        hasHiddenPaired: Bool
+    ) -> String {
+        if accessState == .permissionDenied {
+            return "Paired devices cannot be listed without Bluetooth permission."
+        }
+        return hasHiddenPaired ? "All paired devices are hidden" : "No paired devices"
     }
 }
 
