@@ -17,6 +17,7 @@ struct BlueFlipApp: App {
                 .environmentObject(hotKeys)
         } label: {
             Image(nsImage: MenuBarIcon.image(isConnected: bt.hasActiveConnection))
+                .accessibilityLabel(bt.hasActiveConnection ? "BlueFlip — Connected" : "BlueFlip")
         }
         .menuBarExtraStyle(.window)
     }

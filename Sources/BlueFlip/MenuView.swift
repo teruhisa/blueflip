@@ -288,7 +288,9 @@ struct MenuView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .frame(width: 14)
-                    Text(d.name + (d.isPrimarySwitchable ? "  ⌨︎" : "")).lineLimit(1)
+                    Text(d.name + (d.isPrimarySwitchable ? "  ⌨︎" : ""))
+                        .lineLimit(1)
+                        .help(d.name)
                 }
                 if let subtitle = rowSubtitle(d, probing: probing) {
                     Text(subtitle)
@@ -308,7 +310,7 @@ struct MenuView: View {
             } else {
                 Button("Connect") { bt.connect(d.address) }.disabled(busy)
             }
-            autoConnectButton(for: d.address)
+            autoConnectButton(for: d)
             Button {
                 d.isSwitchable ? bt.forget(d.address) : bt.remember(address: d.address, name: d.name)
             } label: {
@@ -319,6 +321,9 @@ struct MenuView: View {
             .help(d.isSwitchable
                   ? (d.isPaired ? "Disable Grab/Release switching" : "Forget unpaired device")
                   : "Enable Grab/Release switching")
+            .accessibilityLabel(d.isSwitchable
+                                ? (d.isPaired ? "Disable switching for \(d.name)" : "Forget unpaired device \(d.name)")
+                                : "Enable switching for \(d.name)")
             if !d.isSwitchable {
                 Button {
                     bt.hideDevice(d.address)
@@ -328,12 +333,15 @@ struct MenuView: View {
                 }
                 .buttonStyle(.borderless)
                 .help("Hide device")
+                .accessibilityLabel("Hide \(d.name)")
             }
         }
     }
 
     private func hiddenRow(_ d: DeviceInfo) -> some View {
         HStack {
+            statusDot(isPaired: true, isConnected: d.isConnected)
+                .opacity(0.75)
             Image(systemName: d.symbolName)
                 .font(.caption)
                 .foregroundStyle(.tertiary)
@@ -342,6 +350,7 @@ struct MenuView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+                .help(d.name)
             Spacer()
             Button {
                 bt.unhideDevice(d.address)
@@ -352,21 +361,25 @@ struct MenuView: View {
             }
             .buttonStyle(.borderless)
             .help("Show device")
+            .accessibilityLabel("Show \(d.name)")
         }
         .padding(.leading, 12)
     }
 
-    private func autoConnectButton(for address: String) -> some View {
-        let enabled = bt.isAutoConnectEnabled(for: address)
+    private func autoConnectButton(for device: ManagedDevice) -> some View {
+        let enabled = bt.isAutoConnectEnabled(for: device.address)
         let active = enabled && bt.autoConnectOnWake
         return Button {
-            bt.toggleAutoConnect(for: address)
+            bt.toggleAutoConnect(for: device.address)
         } label: {
             Image(systemName: enabled ? "bolt.fill" : "bolt")
                 .foregroundStyle(active ? Color.accentColor : enabled ? Color.secondary : Color.secondary.opacity(0.6))
         }
         .buttonStyle(.borderless)
         .help(autoConnectHelp(enabled: enabled))
+        .accessibilityLabel(enabled
+                            ? "Disable auto-connect on wake for \(device.name)"
+                            : "Enable auto-connect on wake for \(device.name)")
     }
 
     private func autoConnectHelp(enabled: Bool) -> String {
@@ -380,9 +393,12 @@ struct MenuView: View {
     }
 
     private func statusDot(isPaired: Bool, isConnected: Bool) -> some View {
-        Circle()
+        let statusText = isConnected ? "Connected" : isPaired ? "Paired, not connected" : "Not paired on this Mac"
+        return Circle()
             .fill(isConnected ? Color.green : isPaired ? Color.orange : Color.gray.opacity(0.4))
             .frame(width: 8, height: 8)
+            .help(statusText)
+            .accessibilityLabel(statusText)
     }
 
     private func rowSubtitle(_ d: ManagedDevice, probing: Bool) -> String? {
