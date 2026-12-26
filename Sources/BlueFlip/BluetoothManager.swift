@@ -95,8 +95,46 @@ enum BluetoothOperationGuard {
         }
     }
 
+    static let pairAttemptTimeout: TimeInterval = 12
+    static let postPairConnectTimeout: TimeInterval = 8
+    static let postPairConnectGraceTimeout: TimeInterval = 2
+
     static func canUnpairAfterFailedReconnect(isBluetoothPoweredOn: Bool) -> Bool {
         isBluetoothPoweredOn
+    }
+
+    /// Clamps a per-attempt step timeout against the remaining time before the overall deadline.
+    static func clampedStepTimeout(
+        preferred: TimeInterval,
+        remaining: TimeInterval,
+        minimum: TimeInterval = 0
+    ) -> TimeInterval {
+        guard preferred.isFinite, preferred > 0 else { return 0 }
+        let safeMinimum = minimum.isFinite ? min(preferred, max(0, minimum)) : 0
+        let safeRemaining: TimeInterval
+        if remaining.isNaN {
+            safeRemaining = 0
+        } else if remaining == .infinity {
+            safeRemaining = preferred
+        } else {
+            safeRemaining = max(0, remaining)
+        }
+        return min(preferred, max(safeMinimum, safeRemaining))
+    }
+
+    /// Returns the retry delay before the next pairing attempt, or `nil` when sleeping would
+    /// reach or pass the overall deadline.
+    static func retryDelayBeforeNextAttempt(
+        preferred: Duration,
+        remaining: TimeInterval
+    ) -> Duration? {
+        guard !remaining.isNaN, remaining > 0 else { return nil }
+        guard preferred > .zero else { return .zero }
+        let preferredSeconds =
+            Double(preferred.components.seconds) +
+            Double(preferred.components.attoseconds) / 1e18
+        guard remaining > preferredSeconds else { return nil }
+        return preferred
     }
 }
 
@@ -727,9 +765,12 @@ final class BluetoothManager: NSObject, ObservableObject {
     func disconnect(_ address: String) {
         run(address, "Disconnecting") { [self] device in
             try Task.checkCancellation()
+            guard device.isConnected() else {
+                return "\(name(device)) is already disconnected"
+            }
             let r = device.closeConnection()
             try Task.checkCancellation()
-            if r != kIOReturnSuccess {
+            guard r == kIOReturnSuccess || !device.isConnected() else {
                 throw BTError("Could not disconnect \(name(device)): \(BluetoothErrorFormatter.describe(r))")
             }
             return "Disconnected \(name(device))"
@@ -805,18 +846,34 @@ final class BluetoothManager: NSObject, ObservableObject {
                 guard isBluetoothPoweredOn else {
                     throw BTError(BluetoothOperationGuard.radioOffMidAttemptMessage)
                 }
-                last = await device.pair(timeout: 12)
+                let pairTimeout = BluetoothOperationGuard.clampedStepTimeout(
+                    preferred: BluetoothOperationGuard.pairAttemptTimeout,
+                    remaining: deadline.timeIntervalSinceNow
+                )
+                guard pairTimeout > 0 else { break }
+                last = await device.pair(timeout: pairTimeout)
                 try Task.checkCancellation()
                 if last == kIOReturnSuccess {
-                    let connectResult = await device.openConnection(timeout: 8)
+                    let connectTimeout = BluetoothOperationGuard.clampedStepTimeout(
+                        preferred: BluetoothOperationGuard.postPairConnectTimeout,
+                        remaining: deadline.timeIntervalSinceNow,
+                        minimum: BluetoothOperationGuard.postPairConnectGraceTimeout
+                    )
+                    let connectResult = await device.openConnection(timeout: connectTimeout)
                     try Task.checkCancellation()
                     if connectResult == kIOReturnSuccess || device.isConnected() {
                         return "Grabbed \(name(device))"
                     }
                     last = connectResult
                 }
-                if pairRetryDelay > .zero {
-                    try await Task.sleep(for: pairRetryDelay)
+                guard let retryDelay = BluetoothOperationGuard.retryDelayBeforeNextAttempt(
+                    preferred: pairRetryDelay,
+                    remaining: deadline.timeIntervalSinceNow
+                ) else {
+                    break
+                }
+                if retryDelay > .zero {
+                    try await Task.sleep(for: retryDelay)
                 } else {
                     await Task.yield()
                 }

@@ -2020,6 +2020,293 @@ final class BluetoothOperationGuardTests: XCTestCase {
         XCTAssertTrue(manager.wakeProbing.isEmpty)
         XCTAssertTrue(prober.openedAddresses.isEmpty)
     }
+
+    func testClampedStepTimeoutAndRetryDelayPureHelpers() {
+        // Pair step timeout clamping without a grace floor
+        XCTAssertEqual(
+            BluetoothOperationGuard.clampedStepTimeout(preferred: 12, remaining: 25),
+            12
+        )
+        XCTAssertEqual(
+            BluetoothOperationGuard.clampedStepTimeout(preferred: 12, remaining: 1.5),
+            1.5
+        )
+        XCTAssertEqual(
+            BluetoothOperationGuard.clampedStepTimeout(preferred: 12, remaining: 0),
+            0
+        )
+        XCTAssertEqual(
+            BluetoothOperationGuard.clampedStepTimeout(preferred: 12, remaining: -3),
+            0
+        )
+        XCTAssertEqual(
+            BluetoothOperationGuard.clampedStepTimeout(preferred: 12, remaining: .nan),
+            0
+        )
+        XCTAssertEqual(
+            BluetoothOperationGuard.clampedStepTimeout(preferred: 12, remaining: .infinity),
+            12
+        )
+        XCTAssertEqual(
+            BluetoothOperationGuard.clampedStepTimeout(preferred: 0, remaining: 10, minimum: 2),
+            0
+        )
+
+        // Post-pair connect timeout clamping with a grace floor
+        XCTAssertEqual(
+            BluetoothOperationGuard.clampedStepTimeout(preferred: 8, remaining: 10, minimum: 2),
+            8
+        )
+        XCTAssertEqual(
+            BluetoothOperationGuard.clampedStepTimeout(preferred: 8, remaining: 4.5, minimum: 2),
+            4.5
+        )
+        XCTAssertEqual(
+            BluetoothOperationGuard.clampedStepTimeout(preferred: 8, remaining: 0.5, minimum: 2),
+            2
+        )
+        XCTAssertEqual(
+            BluetoothOperationGuard.clampedStepTimeout(preferred: 8, remaining: -1, minimum: 2),
+            2
+        )
+        XCTAssertEqual(
+            BluetoothOperationGuard.clampedStepTimeout(preferred: 8, remaining: 1, minimum: 12),
+            8
+        )
+
+        // Retry delay eligibility against remaining deadline
+        XCTAssertEqual(
+            BluetoothOperationGuard.retryDelayBeforeNextAttempt(preferred: .seconds(2), remaining: 5),
+            .seconds(2)
+        )
+        XCTAssertNil(
+            BluetoothOperationGuard.retryDelayBeforeNextAttempt(preferred: .seconds(2), remaining: 2)
+        )
+        XCTAssertNil(
+            BluetoothOperationGuard.retryDelayBeforeNextAttempt(preferred: .seconds(2), remaining: 1.5)
+        )
+        XCTAssertNil(
+            BluetoothOperationGuard.retryDelayBeforeNextAttempt(preferred: .seconds(2), remaining: 0)
+        )
+        XCTAssertNil(
+            BluetoothOperationGuard.retryDelayBeforeNextAttempt(preferred: .seconds(2), remaining: -1)
+        )
+        XCTAssertNil(
+            BluetoothOperationGuard.retryDelayBeforeNextAttempt(preferred: .seconds(2), remaining: .nan)
+        )
+        XCTAssertEqual(
+            BluetoothOperationGuard.retryDelayBeforeNextAttempt(preferred: .seconds(2), remaining: .infinity),
+            .seconds(2)
+        )
+        XCTAssertEqual(
+            BluetoothOperationGuard.retryDelayBeforeNextAttempt(preferred: .zero, remaining: 0.1),
+            .zero
+        )
+        XCTAssertNil(
+            BluetoothOperationGuard.retryDelayBeforeNextAttempt(preferred: .zero, remaining: 0)
+        )
+    }
+
+    func testDisconnectSucceedsCleanlyWhenDeviceIsAlreadyDisconnectedUpfront() async {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let device = MockBluetoothDeviceController(address: sampleAddress, connected: false, paired: true)
+
+        let finishedExp = expectation(description: "disconnect succeeds when already disconnected")
+        var finalNotification: (String, Bool)?
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in device },
+            onStatusChange: { text, notify in
+                if notify {
+                    finalNotification = (text, notify)
+                    finishedExp.fulfill()
+                }
+            }
+        )
+
+        manager.disconnect(sampleAddress)
+
+        await fulfillment(of: [finishedExp], timeout: 2.0)
+
+        XCTAssertEqual(device.closeCallCount, 0)
+        XCTAssertTrue(manager.busy.isEmpty)
+        XCTAssertFalse(manager.statusIsError)
+        XCTAssertEqual(finalNotification?.0, "Keychron K2 is already disconnected")
+        XCTAssertEqual(finalNotification?.1, true)
+        XCTAssertEqual(manager.status, "Keychron K2 is already disconnected")
+    }
+
+    func testDisconnectSucceedsWhenCloseConnectionReturnsNotOpenAndDeviceBecomesDisconnected() async {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let device = MockBluetoothDeviceController(address: sampleAddress, connected: true, paired: true)
+        device.closeHandler = {
+            device.connected = false
+            return kIOReturnNotOpen
+        }
+
+        let finishedExp = expectation(description: "disconnect succeeds after concurrent close returning kIOReturnNotOpen")
+        var finalNotification: (String, Bool)?
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in device },
+            onStatusChange: { text, notify in
+                if notify {
+                    finalNotification = (text, notify)
+                    finishedExp.fulfill()
+                }
+            }
+        )
+
+        manager.disconnect(sampleAddress)
+
+        await fulfillment(of: [finishedExp], timeout: 2.0)
+
+        XCTAssertEqual(device.closeCallCount, 1)
+        XCTAssertFalse(device.connected)
+        XCTAssertTrue(manager.busy.isEmpty)
+        XCTAssertFalse(manager.statusIsError)
+        XCTAssertEqual(finalNotification?.0, "Disconnected Keychron K2")
+        XCTAssertEqual(finalNotification?.1, true)
+        XCTAssertEqual(manager.status, "Disconnected Keychron K2")
+    }
+
+    func testDisconnectThrowsErrorWhenCloseConnectionFailsAndDeviceRemainsConnected() async {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let device = MockBluetoothDeviceController(address: sampleAddress, connected: true, paired: true)
+        device.closeHandler = { kIOReturnNotOpen }
+
+        let finishedExp = expectation(description: "disconnect reports error when device stays connected")
+        var finalNotification: (String, Bool)?
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in device },
+            onStatusChange: { text, notify in
+                if notify {
+                    finalNotification = (text, notify)
+                    finishedExp.fulfill()
+                }
+            }
+        )
+
+        manager.disconnect(sampleAddress)
+
+        await fulfillment(of: [finishedExp], timeout: 2.0)
+
+        XCTAssertEqual(device.closeCallCount, 1)
+        XCTAssertTrue(device.connected)
+        XCTAssertTrue(manager.busy.isEmpty)
+        XCTAssertTrue(manager.statusIsError)
+        XCTAssertEqual(finalNotification?.0, "Could not disconnect Keychron K2: Bluetooth is unavailable")
+        XCTAssertEqual(finalNotification?.1, true)
+        XCTAssertEqual(manager.status, "Could not disconnect Keychron K2: Bluetooth is unavailable")
+    }
+
+    func testGrabClampsPerAttemptPairTimeoutToRemainingDeadline() async {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let device = MockBluetoothDeviceController(address: sampleAddress, connected: false, paired: false)
+        device.pairHandler = { _ in ioReturnTimeout }
+
+        let finishedExp = expectation(description: "grab exits cleanly after clamped pair attempt")
+        let start = Date()
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in device },
+            pairRetryDelay: .seconds(5),
+            pairDeadline: 1.5,
+            onStatusChange: { _, notify in
+                if notify {
+                    finishedExp.fulfill()
+                }
+            }
+        )
+
+        manager.grab(sampleAddress)
+
+        await fulfillment(of: [finishedExp], timeout: 2.0)
+
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertEqual(device.pairCalls.count, 1)
+        XCTAssertGreaterThan(device.pairCalls[0], 0)
+        XCTAssertLessThanOrEqual(device.pairCalls[0], 1.5)
+        XCTAssertLessThan(elapsed, 1.0, "Should skip 5s retry sleep when remaining deadline cannot fit it")
+        XCTAssertTrue(manager.busy.isEmpty)
+        XCTAssertTrue(manager.statusIsError)
+    }
+
+    func testGrabClampsPostPairConnectTimeoutAndPreservesGraceWindow() async {
+        // Case 1: remaining deadline is between grace floor (2s) and preferred connect timeout (8s).
+        do {
+            let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+            let device = MockBluetoothDeviceController(address: sampleAddress, connected: false, paired: false)
+            device.pairHandler = { _ in
+                device.paired = true
+                return kIOReturnSuccess
+            }
+            device.openHandler = { _ in
+                device.connected = true
+                return kIOReturnSuccess
+            }
+
+            let finishedExp = expectation(description: "grab connects with deadline-clamped timeout")
+            let manager = BluetoothManager(
+                powerChecker: power,
+                deviceProvider: { _ in device },
+                pairDeadline: 4.0,
+                onStatusChange: { _, notify in
+                    if notify { finishedExp.fulfill() }
+                }
+            )
+
+            manager.grab(sampleAddress)
+            await fulfillment(of: [finishedExp], timeout: 2.0)
+
+            XCTAssertEqual(device.pairCalls.count, 1)
+            XCTAssertLessThanOrEqual(device.pairCalls[0], 4.0)
+            XCTAssertEqual(device.openCalls.count, 1)
+            XCTAssertGreaterThan(device.openCalls[0], 2.0)
+            XCTAssertLessThanOrEqual(device.openCalls[0], 4.0)
+            XCTAssertFalse(manager.statusIsError)
+            XCTAssertEqual(manager.status, "Grabbed Keychron K2")
+        }
+
+        // Case 2: pairing succeeds with less than 2s remaining — connect still gets the 2s grace window.
+        do {
+            let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+            let device = MockBluetoothDeviceController(address: sampleAddress, connected: false, paired: false)
+            device.pairHandler = { _ in
+                device.paired = true
+                return kIOReturnSuccess
+            }
+            device.openHandler = { _ in
+                device.connected = true
+                return kIOReturnSuccess
+            }
+
+            let finishedExp = expectation(description: "grab connects with 2s grace floor after late pairing")
+            let manager = BluetoothManager(
+                powerChecker: power,
+                deviceProvider: { _ in device },
+                pairDeadline: 0.5,
+                onStatusChange: { _, notify in
+                    if notify { finishedExp.fulfill() }
+                }
+            )
+
+            manager.grab(sampleAddress)
+            await fulfillment(of: [finishedExp], timeout: 2.0)
+
+            XCTAssertEqual(device.pairCalls.count, 1)
+            XCTAssertLessThanOrEqual(device.pairCalls[0], 0.5)
+            XCTAssertEqual(device.openCalls.count, 1)
+            XCTAssertEqual(device.openCalls[0], BluetoothOperationGuard.postPairConnectGraceTimeout)
+            XCTAssertFalse(manager.statusIsError)
+            XCTAssertEqual(manager.status, "Grabbed Keychron K2")
+        }
+    }
 }
 
 @MainActor
