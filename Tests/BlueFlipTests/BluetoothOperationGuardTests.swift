@@ -861,4 +861,261 @@ final class BluetoothOperationGuardTests: XCTestCase {
         XCTAssertEqual(registeredAddresses, [sampleAddress, secondAddress, sampleAddress])
         XCTAssertEqual(manager.disconnectNotificationAddresses, [sampleAddress, secondAddress])
     }
+
+    func testHideDeviceRemovesFromAutoConnectAndCancelsWakeProbing() async {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let prober = MockWakeProber(
+            pairedAddresses: [sampleAddress],
+            connectedAddresses: []
+        )
+        let probeStartedExp = expectation(description: "wake probe starts for device")
+        var probeContinuation: CheckedContinuation<IOReturn, Never>?
+        prober.openHandler = { _ in
+            probeStartedExp.fulfill()
+            return await withCheckedContinuation { continuation in
+                probeContinuation = continuation
+            }
+        }
+
+        let connector = WakeAutoConnector(
+            prober: prober,
+            config: .init(
+                settleDelay: 0,
+                powerWaitAttempts: 1,
+                powerWaitInterval: 0,
+                maxRounds: 2,
+                connectTimeout: 1,
+                retryDelay: 0
+            )
+        )
+
+        var statusMessages: [String] = []
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in nil },
+            pairedDevicesProvider: { [sampleAddress] in
+                [
+                    DeviceInfo(
+                        address: sampleAddress,
+                        name: "AirPods Pro",
+                        isConnected: false,
+                        category: .audio,
+                        symbolName: "airpodspro"
+                    ),
+                ]
+            },
+            autoConnectOnWake: true,
+            autoConnectAddresses: [sampleAddress],
+            wakeAutoConnector: connector,
+            isMacActive: { true },
+            onStatusChange: { text, _ in
+                statusMessages.append(text)
+            }
+        )
+
+        manager.handleSystemWake()
+        await fulfillment(of: [probeStartedExp], timeout: 2.0)
+
+        XCTAssertEqual(manager.wakeProbing, [sampleAddress])
+        XCTAssertTrue(manager.autoConnectAddresses.contains(sampleAddress))
+
+        manager.hideDevice(sampleAddress)
+
+        XCTAssertTrue(manager.isHidden(sampleAddress))
+        XCTAssertFalse(manager.autoConnectAddresses.contains(sampleAddress))
+        XCTAssertTrue(manager.activeAutoConnectAddresses.isEmpty)
+        XCTAssertTrue(manager.wakeProbing.isEmpty)
+
+        // Even if the in-flight openConnection resolves with success after hiding,
+        // the cancelled probe must not report auto-connected or start another round.
+        probeContinuation?.resume(returning: kIOReturnSuccess)
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+
+        XCTAssertEqual(prober.openedAddresses, [sampleAddress])
+        XCTAssertTrue(statusMessages.isEmpty)
+        XCTAssertTrue(manager.wakeProbing.isEmpty)
+    }
+
+    func testOrphanedAndHiddenAutoConnectAddressesExcludedFromActiveSetWakeAndMenuBarState() async {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let orphanedAddress = "99-88-77-66-55-44"
+        let hiddenAutoConnectAddress = "22-33-44-55-66-77"
+        let visibleConnectedAddress = "11-22-33-44-55-66"
+
+        let prober = MockWakeProber(
+            pairedAddresses: [hiddenAutoConnectAddress, visibleConnectedAddress],
+            connectedAddresses: [visibleConnectedAddress]
+        )
+        let connector = WakeAutoConnector(
+            prober: prober,
+            config: .init(
+                settleDelay: 0,
+                powerWaitAttempts: 1,
+                powerWaitInterval: 0,
+                maxRounds: 1,
+                connectTimeout: 1,
+                retryDelay: 0
+            )
+        )
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in nil },
+            pairedDevicesProvider: {
+                [
+                    DeviceInfo(
+                        address: visibleConnectedAddress,
+                        name: "Keychron K2",
+                        isConnected: true,
+                        category: .input,
+                        symbolName: "keyboard"
+                    ),
+                    DeviceInfo(
+                        address: hiddenAutoConnectAddress,
+                        name: "Old Headset",
+                        isConnected: false,
+                        category: .audio,
+                        symbolName: "headphones"
+                    ),
+                ]
+            },
+            hiddenAddresses: [hiddenAutoConnectAddress],
+            autoConnectOnWake: true,
+            autoConnectAddresses: [orphanedAddress, hiddenAutoConnectAddress],
+            wakeAutoConnector: connector,
+            isMacActive: { true }
+        )
+
+        manager.refresh()
+
+        // Orphaned and hidden non-remembered addresses are excluded from activeAutoConnectAddresses
+        // so empty-selection onboarding state is not suppressed.
+        XCTAssertEqual(manager.autoConnectAddresses, [orphanedAddress, hiddenAutoConnectAddress])
+        XCTAssertTrue(manager.activeAutoConnectAddresses.isEmpty)
+
+        // Menu bar active connection falls back to non-hidden connected paired devices.
+        XCTAssertTrue(manager.hasActiveConnection)
+
+        // System wake does not probe orphaned or hidden non-remembered devices.
+        manager.handleSystemWake()
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+        XCTAssertTrue(prober.openedAddresses.isEmpty)
+
+        // Enabling auto-connect on a visible paired device includes it in activeAutoConnectAddresses.
+        manager.toggleAutoConnect(for: visibleConnectedAddress)
+        XCTAssertEqual(manager.activeAutoConnectAddresses, [visibleConnectedAddress])
+        XCTAssertTrue(manager.hasActiveConnection)
+
+        // A remembered (even unpaired) device is included in activeAutoConnectAddresses
+        // and scopes hasActiveConnection to tracked devices rather than falling back.
+        let rememberedUnpairedAddress = "aa-11-bb-22-cc-33"
+        manager.toggleAutoConnect(for: visibleConnectedAddress)
+        manager.remember(address: rememberedUnpairedAddress, name: "Magic Trackpad")
+        manager.toggleAutoConnect(for: rememberedUnpairedAddress)
+        XCTAssertEqual(manager.activeAutoConnectAddresses, [rememberedUnpairedAddress])
+        XCTAssertFalse(manager.hasActiveConnection)
+    }
+
+    func testAutoConnectButtonPresentationForPairedAndUnpairedDevices() {
+        let unpairedEnabledOn = AutoConnectButtonPresentation(
+            isPaired: false,
+            isEnabled: true,
+            autoConnectOnWake: true
+        )
+        XCTAssertEqual(unpairedEnabledOn.symbolName, "bolt.fill")
+        XCTAssertEqual(unpairedEnabledOn.tone, .secondary)
+        XCTAssertEqual(
+            unpairedEnabledOn.helpText,
+            "Will auto-connect on wake once paired on this Mac (click to disable)"
+        )
+
+        let unpairedEnabledOff = AutoConnectButtonPresentation(
+            isPaired: false,
+            isEnabled: true,
+            autoConnectOnWake: false
+        )
+        XCTAssertEqual(unpairedEnabledOff.symbolName, "bolt.fill")
+        XCTAssertEqual(unpairedEnabledOff.tone, .secondary)
+        XCTAssertEqual(
+            unpairedEnabledOff.helpText,
+            "Will auto-connect on wake once paired on this Mac (click to disable)"
+        )
+
+        let unpairedDisabled = AutoConnectButtonPresentation(
+            isPaired: false,
+            isEnabled: false,
+            autoConnectOnWake: true
+        )
+        XCTAssertEqual(unpairedDisabled.symbolName, "bolt")
+        XCTAssertEqual(unpairedDisabled.tone, .muted)
+        XCTAssertEqual(unpairedDisabled.helpText, "Auto-connect on wake once paired")
+
+        let pairedEnabledOn = AutoConnectButtonPresentation(
+            isPaired: true,
+            isEnabled: true,
+            autoConnectOnWake: true
+        )
+        XCTAssertEqual(pairedEnabledOn.symbolName, "bolt.fill")
+        XCTAssertEqual(pairedEnabledOn.tone, .accent)
+        XCTAssertEqual(pairedEnabledOn.helpText, "Auto-connects when Mac wakes (click to disable)")
+
+        let pairedEnabledOff = AutoConnectButtonPresentation(
+            isPaired: true,
+            isEnabled: true,
+            autoConnectOnWake: false
+        )
+        XCTAssertEqual(pairedEnabledOff.symbolName, "bolt.fill")
+        XCTAssertEqual(pairedEnabledOff.tone, .secondary)
+        XCTAssertEqual(
+            pairedEnabledOff.helpText,
+            "Selected for wake auto-connect (turn on 'Auto-connect on wake' below)"
+        )
+
+        let pairedDisabled = AutoConnectButtonPresentation(
+            isPaired: true,
+            isEnabled: false,
+            autoConnectOnWake: true
+        )
+        XCTAssertEqual(pairedDisabled.symbolName, "bolt")
+        XCTAssertEqual(pairedDisabled.tone, .muted)
+        XCTAssertEqual(pairedDisabled.helpText, "Auto-connect when Mac opens")
+    }
+}
+
+@MainActor
+private final class MockWakeProber: WakeBluetoothProbing {
+    var isBluetoothPoweredOn = true
+    var pairedAddresses: Set<String>
+    var connectedAddresses: Set<String>
+    private(set) var openedAddresses: [String] = []
+    var openHandler: ((String) async -> IOReturn)?
+
+    init(pairedAddresses: Set<String>, connectedAddresses: Set<String>) {
+        self.pairedAddresses = pairedAddresses
+        self.connectedAddresses = connectedAddresses
+    }
+
+    func isPaired(_ address: String) -> Bool {
+        pairedAddresses.contains(address)
+    }
+
+    func isConnected(_ address: String) -> Bool {
+        connectedAddresses.contains(address)
+    }
+
+    func displayName(for address: String) -> String {
+        address
+    }
+
+    func openConnection(_ address: String, timeout: TimeInterval) async -> IOReturn {
+        openedAddresses.append(address)
+        if let openHandler {
+            return await openHandler(address)
+        }
+        return ioReturnTimeout
+    }
 }

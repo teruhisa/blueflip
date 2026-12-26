@@ -47,7 +47,7 @@ struct MenuView: View {
                 .toggleStyle(.checkbox)
                 .help("Only auto-connects when this Mac is unlocked with the display on")
 
-                if bt.autoConnectOnWake && bt.autoConnectAddresses.isEmpty {
+                if bt.autoConnectOnWake && bt.activeAutoConnectAddresses.isEmpty {
                     Text("Click the bolt icon next to a headset or device above to auto-connect it when this Mac opens.")
                         .font(.caption2).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -368,28 +368,33 @@ struct MenuView: View {
 
     private func autoConnectButton(for device: ManagedDevice) -> some View {
         let enabled = bt.isAutoConnectEnabled(for: device.address)
-        let active = enabled && bt.autoConnectOnWake
+        let presentation = AutoConnectButtonPresentation(
+            isPaired: device.isPaired,
+            isEnabled: enabled,
+            autoConnectOnWake: bt.autoConnectOnWake
+        )
         return Button {
             bt.toggleAutoConnect(for: device.address)
         } label: {
-            Image(systemName: enabled ? "bolt.fill" : "bolt")
-                .foregroundStyle(active ? Color.accentColor : enabled ? Color.secondary : Color.secondary.opacity(0.6))
+            Image(systemName: presentation.symbolName)
+                .foregroundStyle(foregroundStyle(for: presentation.tone))
         }
         .buttonStyle(.borderless)
-        .help(autoConnectHelp(enabled: enabled))
+        .help(presentation.helpText)
         .accessibilityLabel(enabled
                             ? "Disable auto-connect on wake for \(device.name)"
                             : "Enable auto-connect on wake for \(device.name)")
     }
 
-    private func autoConnectHelp(enabled: Bool) -> String {
-        if enabled && bt.autoConnectOnWake {
-            return "Auto-connects when Mac wakes (click to disable)"
+    private func foregroundStyle(for tone: AutoConnectButtonPresentation.Tone) -> Color {
+        switch tone {
+        case .accent:
+            return Color.accentColor
+        case .secondary:
+            return Color.secondary
+        case .muted:
+            return Color.secondary.opacity(0.6)
         }
-        if enabled {
-            return "Selected for wake auto-connect (turn on 'Auto-connect on wake' below)"
-        }
-        return "Auto-connect when Mac opens"
     }
 
     private func statusDot(isPaired: Bool, isConnected: Bool) -> some View {
@@ -413,6 +418,42 @@ private struct DeviceListContentHeightKey: PreferenceKey {
 
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
         value = max(value, nextValue())
+    }
+}
+
+/// Pure presentation model for the per-device wake auto-connect bolt button.
+struct AutoConnectButtonPresentation: Equatable {
+    enum Tone: Equatable {
+        case accent
+        case secondary
+        case muted
+    }
+
+    let symbolName: String
+    let tone: Tone
+    let helpText: String
+
+    init(isPaired: Bool, isEnabled: Bool, autoConnectOnWake: Bool) {
+        self.symbolName = isEnabled ? "bolt.fill" : "bolt"
+        if isEnabled && autoConnectOnWake && isPaired {
+            self.tone = .accent
+        } else if isEnabled {
+            self.tone = .secondary
+        } else {
+            self.tone = .muted
+        }
+
+        if !isPaired {
+            self.helpText = isEnabled
+                ? "Will auto-connect on wake once paired on this Mac (click to disable)"
+                : "Auto-connect on wake once paired"
+        } else if isEnabled && autoConnectOnWake {
+            self.helpText = "Auto-connects when Mac wakes (click to disable)"
+        } else if isEnabled {
+            self.helpText = "Selected for wake auto-connect (turn on 'Auto-connect on wake' below)"
+        } else {
+            self.helpText = "Auto-connect when Mac opens"
+        }
     }
 }
 

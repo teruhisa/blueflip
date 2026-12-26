@@ -109,7 +109,8 @@ final class BluetoothManager: NSObject, ObservableObject {
     private(set) var disconnectNotificationAddresses: Set<String> = []
     private var disconnectNotifications: [String: IOBluetoothUserNotification] = [:]
     private let wakeObserver = WakeObserver()
-    private let wakeAutoConnector = WakeAutoConnector()
+    private let wakeAutoConnector: WakeAutoConnector
+    private let isMacActiveOverride: (@MainActor () -> Bool)?
     private let powerChecker: BluetoothPowerChecking
     private let deviceProvider: @MainActor (String) -> (any BluetoothDeviceControlling)?
     private let pairedDevicesProvider: (@MainActor () -> [DeviceInfo])?
@@ -132,6 +133,8 @@ final class BluetoothManager: NSObject, ObservableObject {
         self.hiddenAddresses = HiddenDevicesStore.load()
         self.autoConnectOnWake = prefs.isEnabled
         self.autoConnectAddresses = prefs.deviceAddresses
+        self.wakeAutoConnector = WakeAutoConnector()
+        self.isMacActiveOverride = nil
         self.powerChecker = IOBluetoothPowerChecker()
         self.deviceProvider = { address in
             IOBluetoothDevice(addressString: address).map(IOBluetoothDeviceController.init)
@@ -161,7 +164,10 @@ final class BluetoothManager: NSObject, ObservableObject {
         disconnectNotificationRegistrar: (@MainActor (String) -> Bool)? = nil,
         remembered: [RememberedDevice] = [],
         hiddenAddresses: Set<String> = [],
+        autoConnectOnWake: Bool = false,
         autoConnectAddresses: Set<String> = [],
+        wakeAutoConnector: WakeAutoConnector? = nil,
+        isMacActive: (@MainActor () -> Bool)? = nil,
         disconnectPollDelay: Duration = .zero,
         postReleaseDelay: Duration = .zero,
         postUnpairDelay: Duration = .zero,
@@ -171,8 +177,10 @@ final class BluetoothManager: NSObject, ObservableObject {
     ) {
         self.remembered = RememberedStore.normalize(remembered)
         self.hiddenAddresses = Set(hiddenAddresses.compactMap { normalizeAddress($0) })
-        self.autoConnectOnWake = false
+        self.autoConnectOnWake = autoConnectOnWake
         self.autoConnectAddresses = Set(autoConnectAddresses.compactMap { normalizeAddress($0) })
+        self.wakeAutoConnector = wakeAutoConnector ?? WakeAutoConnector()
+        self.isMacActiveOverride = isMacActive
         self.powerChecker = powerChecker
         self.deviceProvider = deviceProvider
         self.pairedDevicesProvider = pairedDevicesProvider
@@ -358,14 +366,27 @@ final class BluetoothManager: NSObject, ObservableObject {
         return paired.filter { hiddenAddresses.contains($0.address) && !rememberedSet.contains($0.address) }
     }
 
-    /// True when any switchable or auto-connect device is connected to this Mac
+    /// Subset of `autoConnectAddresses` referencing currently paired visible devices or
+    /// remembered devices, excluding orphaned addresses and hidden non-remembered devices.
+    var activeAutoConnectAddresses: Set<String> {
+        let rememberedSet = Set(remembered.map { canonicalAddress($0.address) })
+        let hiddenSet = Set(hiddenAddresses.map(canonicalAddress))
+        let visiblePairedSet = Set(paired.map { canonicalAddress($0.address) })
+            .subtracting(hiddenSet)
+        let knownActive = rememberedSet.union(visiblePairedSet)
+        return autoConnectAddresses.filter { knownActive.contains(canonicalAddress($0)) }
+    }
+
+    /// True when any switchable or active auto-connect device is connected to this Mac
     /// (falling back to any non-hidden paired device if none are tracked yet).
     var hasActiveConnection: Bool {
-        let tracked = Set(remembered.map(\.address)).union(autoConnectAddresses)
-        if !tracked.isEmpty {
-            return paired.contains { tracked.contains($0.address) && $0.isConnected }
+        let activeTracked = Set(remembered.map { canonicalAddress($0.address) })
+            .union(activeAutoConnectAddresses.map(canonicalAddress))
+        if !activeTracked.isEmpty {
+            return paired.contains { activeTracked.contains(canonicalAddress($0.address)) && $0.isConnected }
         }
-        return paired.contains { !hiddenAddresses.contains($0.address) && $0.isConnected }
+        let hiddenSet = Set(hiddenAddresses.map(canonicalAddress))
+        return paired.contains { !hiddenSet.contains(canonicalAddress($0.address)) && $0.isConnected }
     }
 
     // MARK: - Hidden devices
@@ -375,6 +396,12 @@ final class BluetoothManager: NSObject, ObservableObject {
         hiddenAddresses.insert(addr)
         if liveHardwareEnabled {
             HiddenDevicesStore.save(hiddenAddresses)
+        }
+        if autoConnectAddresses.contains(addr) {
+            autoConnectAddresses.remove(addr)
+            wakeAutoConnector.cancel(address: addr)
+            wakeProbing.remove(addr)
+            saveAutoConnectPreferences()
         }
     }
 
@@ -433,14 +460,15 @@ final class BluetoothManager: NSObject, ObservableObject {
 
     func handleSystemWake() {
         refresh()
-        guard autoConnectOnWake, !autoConnectAddresses.isEmpty else { return }
+        guard autoConnectOnWake, !activeAutoConnectAddresses.isEmpty else { return }
         wakeAutoConnector.triggerWakeProbe(
             addresses: { [weak self] in
                 guard let self, self.autoConnectOnWake else { return [] }
                 return self.orderedAutoConnectAddresses()
             },
             isMacActive: { [weak self] in
-                self?.wakeObserver.isMacActive ?? false
+                guard let self else { return false }
+                return self.isMacActiveOverride?() ?? self.wakeObserver.isMacActive
             },
             isBusy: { [weak self] addr in
                 self?.busy.contains(addr) ?? false
@@ -465,7 +493,7 @@ final class BluetoothManager: NSObject, ObservableObject {
     }
 
     private func orderedAutoConnectAddresses() -> [String] {
-        autoConnectAddresses.sorted { lhs, rhs in
+        activeAutoConnectAddresses.sorted { lhs, rhs in
             let lhsAudio = info(for: lhs)?.isAudioDevice ?? false
             let rhsAudio = info(for: rhs)?.isAudioDevice ?? false
             if lhsAudio != rhsAudio { return lhsAudio }
