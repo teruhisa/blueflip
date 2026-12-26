@@ -4,53 +4,14 @@ import SwiftUI
 struct MenuView: View {
     @EnvironmentObject var bt: BluetoothManager
     @EnvironmentObject var updater: AppUpdater
-    @State private var collapsedCategories: Set<DeviceCategory> = []
+    @State private var categoryCollapseOverrides: [DeviceCategory: Bool] = [:]
+    @State private var deviceListContentHeight: CGFloat = 0
     @State private var showHidden = false
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if bt.groupedDevices.isEmpty {
-                Text(bt.hiddenPaired.isEmpty ? "No paired devices" : "All paired devices are hidden")
-                    .font(.caption).foregroundStyle(.secondary)
-            } else {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(bt.groupedDevices) { group in
-                        categoryGroupSection(group)
-                    }
-                }
-            }
-
-            if !bt.hiddenPaired.isEmpty {
-                HStack {
-                    Button {
-                        showHidden.toggle()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: showHidden ? "chevron.down" : "chevron.right")
-                                .font(.caption2)
-                            Text("Hidden (\(bt.hiddenPaired.count))")
-                                .font(.caption)
-                        }
-                        .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    Spacer()
-                    if showHidden && bt.hiddenPaired.count > 1 {
-                        Button("Show all") {
-                            bt.unhideAllDevices()
-                            showHidden = false
-                        }
-                        .font(.caption)
-                        .buttonStyle(.link)
-                    }
-                }
-                .padding(.top, 2)
-
-                if showHidden {
-                    ForEach(bt.hiddenPaired) { d in hiddenRow(d) }
-                }
-            }
+            scrollableDeviceList
 
             Divider()
 
@@ -126,15 +87,93 @@ struct MenuView: View {
         .onAppear { bt.refresh() }
     }
 
-    private func categoryGroupSection(_ group: DeviceCategoryGroup) -> some View {
-        let collapsed = collapsedCategories.contains(group.category)
-        return VStack(alignment: .leading, spacing: 6) {
-            Button {
-                if collapsed {
-                    collapsedCategories.remove(group.category)
+    private var scrollableDeviceList: some View {
+        let collapsedCategories = MenuLayoutPolicy.resolvedCollapsedCategories(
+            for: bt.groupedDevices,
+            userOverrides: categoryCollapseOverrides
+        )
+
+        return ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: 10) {
+                if bt.groupedDevices.isEmpty {
+                    Text(bt.hiddenPaired.isEmpty ? "No paired devices" : "All paired devices are hidden")
+                        .font(.caption).foregroundStyle(.secondary)
                 } else {
-                    collapsedCategories.insert(group.category)
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(bt.groupedDevices) { group in
+                            categoryGroupSection(
+                                group,
+                                isCollapsed: collapsedCategories.contains(group.category)
+                            )
+                        }
+                    }
                 }
+
+                if !bt.hiddenPaired.isEmpty {
+                    hiddenDevicesSection
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                GeometryReader { proxy in
+                    Color.clear.preference(
+                        key: DeviceListContentHeightKey.self,
+                        value: proxy.size.height
+                    )
+                }
+            )
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(height: MenuLayoutPolicy.clampedDeviceListHeight(for: deviceListContentHeight))
+        .frame(maxHeight: MenuLayoutPolicy.maxDeviceListHeight)
+        .onPreferenceChange(DeviceListContentHeightKey.self) { height in
+            let measured = ceil(height)
+            if deviceListContentHeight != measured {
+                deviceListContentHeight = measured
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var hiddenDevicesSection: some View {
+        HStack {
+            Button {
+                showHidden.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: showHidden ? "chevron.down" : "chevron.right")
+                        .font(.caption2)
+                    Text("Hidden (\(bt.hiddenPaired.count))")
+                        .font(.caption)
+                }
+                .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            Spacer()
+            if showHidden && bt.hiddenPaired.count > 1 {
+                Button("Show all") {
+                    bt.unhideAllDevices()
+                    showHidden = false
+                }
+                .font(.caption)
+                .buttonStyle(.link)
+            }
+        }
+        .padding(.top, 2)
+
+        if showHidden {
+            ForEach(bt.hiddenPaired) { d in hiddenRow(d) }
+        }
+    }
+
+    private func categoryGroupSection(_ group: DeviceCategoryGroup, isCollapsed collapsed: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                categoryCollapseOverrides = MenuLayoutPolicy.toggling(
+                    group.category,
+                    for: bt.groupedDevices,
+                    userOverrides: categoryCollapseOverrides
+                )
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: collapsed ? "chevron.right" : "chevron.down")
@@ -292,5 +331,13 @@ struct MenuView: View {
         if probing { return "Checking on wake…" }
         if !d.isPaired { return "Not paired here" }
         return nil
+    }
+}
+
+private struct DeviceListContentHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }
