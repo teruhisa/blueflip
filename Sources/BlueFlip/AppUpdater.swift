@@ -66,7 +66,6 @@ final class AppUpdater: ObservableObject {
     @Published private(set) var automaticallyChecksForUpdates = false
 
     private let controller: SPUStandardUpdaterController?
-    private var cancellables = Set<AnyCancellable>()
 
     var isConfigured: Bool { configuration.isConfigured }
     var displayVersion: String { configuration.displayVersion }

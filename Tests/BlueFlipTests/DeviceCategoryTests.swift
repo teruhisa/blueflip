@@ -57,6 +57,111 @@ final class DeviceCategoryTests: XCTestCase {
         XCTAssertEqual(gamepad, DeviceClassification(category: .input, symbolName: "gamecontroller"))
     }
 
+    func testClassifiesRenamedMagicTrackpadWithDigitizerTabletMinorClass() {
+        // Apple Magic Trackpad reports minor class 0x25 (Pointing 0x20 | DigitizerTablet 0x05).
+        let renamedTrackpad = DeviceCategoryClassifier.classify(BluetoothDeviceDescriptor(
+            name: "Work Desk Pad",
+            deviceClassMajor: UInt32(kBluetoothDeviceClassMajorPeripheral),
+            deviceClassMinor: 0x25
+        ))
+        XCTAssertEqual(
+            renamedTrackpad,
+            DeviceClassification(category: .input, symbolName: "rectangle.and.hand.point.up.left")
+        )
+
+        let bareDigitizer = DeviceCategoryClassifier.classify(BluetoothDeviceDescriptor(
+            name: "Drawing Surface",
+            deviceClassMajor: UInt32(kBluetoothDeviceClassMajorPeripheral),
+            deviceClassMinor: UInt32(kBluetoothDeviceClassMinorPeripheral2DigitizerTablet)
+        ))
+        XCTAssertEqual(
+            bareDigitizer,
+            DeviceClassification(category: .input, symbolName: "rectangle.and.hand.point.up.left")
+        )
+    }
+
+    func testClassifiesModernInputAndAudioPeripheralsByName() {
+        let unclassified = UInt32(kBluetoothDeviceClassMajorUnclassified)
+
+        let mxMechanical = DeviceCategoryClassifier.classify(BluetoothDeviceDescriptor(
+            name: "MX Mechanical",
+            deviceClassMajor: unclassified
+        ))
+        XCTAssertEqual(mxMechanical, DeviceClassification(category: .input, symbolName: "keyboard"))
+
+        let nuphy = DeviceCategoryClassifier.classify(BluetoothDeviceDescriptor(
+            name: "NuPhy Air75",
+            deviceClassMajor: unclassified
+        ))
+        XCTAssertEqual(nuphy, DeviceClassification(category: .input, symbolName: "keyboard"))
+
+        let lofree = DeviceCategoryClassifier.classify(BluetoothDeviceDescriptor(
+            name: "Lofree Flow",
+            deviceClassMajor: unclassified
+        ))
+        XCTAssertEqual(lofree, DeviceClassification(category: .input, symbolName: "keyboard"))
+
+        let ergoK860 = DeviceCategoryClassifier.classify(BluetoothDeviceDescriptor(
+            name: "ERGO K860",
+            deviceClassMajor: unclassified
+        ))
+        XCTAssertEqual(ergoK860, DeviceClassification(category: .input, symbolName: "keyboard"))
+
+        let streamDeck = DeviceCategoryClassifier.classify(BluetoothDeviceDescriptor(
+            name: "Stream Deck",
+            deviceClassMajor: unclassified
+        ))
+        XCTAssertEqual(streamDeck, DeviceClassification(category: .input, symbolName: "keyboard"))
+
+        let wacom = DeviceCategoryClassifier.classify(BluetoothDeviceDescriptor(
+            name: "Wacom Intuos Pro",
+            deviceClassMajor: unclassified
+        ))
+        XCTAssertEqual(wacom, DeviceClassification(category: .input, symbolName: "rectangle.and.hand.point.up.left"))
+
+        let logitechLift = DeviceCategoryClassifier.classify(BluetoothDeviceDescriptor(
+            name: "Logitech Lift",
+            deviceClassMajor: unclassified
+        ))
+        XCTAssertEqual(logitechLift, DeviceClassification(category: .input, symbolName: "computermouse"))
+
+        let sonosRoam = DeviceCategoryClassifier.classify(BluetoothDeviceDescriptor(
+            name: "Sonos Roam",
+            deviceClassMajor: unclassified
+        ))
+        XCTAssertEqual(sonosRoam, DeviceClassification(category: .audio, symbolName: "speaker.wave.2"))
+
+        let stanmore = DeviceCategoryClassifier.classify(BluetoothDeviceDescriptor(
+            name: "Marshall Stanmore III",
+            deviceClassMajor: unclassified
+        ))
+        XCTAssertEqual(stanmore, DeviceClassification(category: .audio, symbolName: "speaker.wave.2"))
+
+        let marshall = DeviceCategoryClassifier.classify(BluetoothDeviceDescriptor(
+            name: "Marshall Major IV",
+            deviceClassMajor: unclassified
+        ))
+        XCTAssertEqual(marshall, DeviceClassification(category: .audio, symbolName: "headphones"))
+
+        let jbl = DeviceCategoryClassifier.classify(BluetoothDeviceDescriptor(
+            name: "JBL Live Pro 2",
+            deviceClassMajor: unclassified
+        ))
+        XCTAssertEqual(jbl, DeviceClassification(category: .audio, symbolName: "headphones"))
+
+        let soundcore = DeviceCategoryClassifier.classify(BluetoothDeviceDescriptor(
+            name: "Soundcore Space Q45",
+            deviceClassMajor: unclassified
+        ))
+        XCTAssertEqual(soundcore, DeviceClassification(category: .audio, symbolName: "headphones"))
+
+        let bangOlufsen = DeviceCategoryClassifier.classify(BluetoothDeviceDescriptor(
+            name: "Bang & Olufsen Beoplay EX",
+            deviceClassMajor: unclassified
+        ))
+        XCTAssertEqual(bangOlufsen, DeviceClassification(category: .audio, symbolName: "headphones"))
+    }
+
     func testClassifiesComputersPhonesAndWearables() {
         let mac = DeviceCategoryClassifier.classify(BluetoothDeviceDescriptor(
             name: "Work Mac",

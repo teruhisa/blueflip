@@ -83,6 +83,7 @@ enum DeviceCategoryClassifier {
     private static let minorPeripheralCombo = UInt32(kBluetoothDeviceClassMinorPeripheral1Combo)
     private static let minorPeripheralJoystick = UInt32(kBluetoothDeviceClassMinorPeripheral2Joystick)
     private static let minorPeripheralGamepad = UInt32(kBluetoothDeviceClassMinorPeripheral2Gamepad)
+    private static let minorPeripheralDigitizerTablet = UInt32(kBluetoothDeviceClassMinorPeripheral2DigitizerTablet)
 
     static func classify(_ descriptor: BluetoothDeviceDescriptor) -> DeviceClassification {
         let lowerName = normalizeWhitespace(descriptor.name.lowercased())
@@ -153,13 +154,15 @@ enum DeviceCategoryClassifier {
             "airpods", "headphone", "headset", "earbud", "earphone", "buds", "beats",
             "speaker", "soundbar", "homepod", "shokz", "aftershokz", "bose",
             "sennheiser", "jabra", "wh-1000", "wf-1000", "microphone",
+            "sonos", "marshall", "stanmore", "jbl", "soundcore", "bang & olufsen",
         ]) || containsWholeWord(lowerName, words: ["pods", "audio", "mic"])
     }
 
     private static func matchesInputName(_ lowerName: String) -> Bool {
         containsAny(lowerName, substrings: [
             "trackpad", "mouse", "keyboard", "keychron", "hhkb", "numpad",
-            "mx master", "mx keys", "mx anywhere", "mx vertical", "mx ergo",
+            "mx master", "mx keys", "mx mechanical", "mx anywhere", "mx vertical", "mx ergo",
+            "nuphy", "lofree", "ergo k860", "wacom", "stream deck", "logitech lift",
             "gamepad", "controller", "dualsense", "dualshock", "joy-con",
             "stylus", "apple pencil",
         ])
@@ -177,7 +180,7 @@ enum DeviceCategoryClassifier {
             return "mic"
         }
         if minor == minorAudioLoudspeaker || minor == minorAudioPortable || minor == minorAudioHiFi
-            || containsAny(lowerName, substrings: ["speaker", "soundbar", "homepod"]) {
+            || containsAny(lowerName, substrings: ["speaker", "soundbar", "homepod", "sonos", "stanmore"]) {
             return "speaker.wave.2"
         }
         return "headphones"
@@ -189,16 +192,19 @@ enum DeviceCategoryClassifier {
             || containsAny(lowerName, substrings: ["gamepad", "controller", "dualsense", "dualshock", "joy-con"]) {
             return "gamecontroller"
         }
-        if lowerName.contains("trackpad") {
+        if lowBits == minorPeripheralDigitizerTablet || containsAny(lowerName, substrings: ["trackpad", "wacom"]) {
             return "rectangle.and.hand.point.up.left"
         }
         let highBits = minor & 0x30
         if highBits == minorPeripheralPointing || lowerName.contains("mouse")
-            || containsAny(lowerName, substrings: ["mx master", "mx anywhere", "mx vertical", "mx ergo"]) {
+            || containsAny(lowerName, substrings: ["mx master", "mx anywhere", "mx vertical", "mx ergo", "logitech lift"]) {
             return "computermouse"
         }
         if highBits == minorPeripheralKeyboard || highBits == minorPeripheralCombo
-            || containsAny(lowerName, substrings: ["keyboard", "keychron", "hhkb", "mx keys", "numpad"]) {
+            || containsAny(lowerName, substrings: [
+                "keyboard", "keychron", "hhkb", "mx keys", "mx mechanical",
+                "nuphy", "lofree", "ergo k860", "numpad", "stream deck",
+            ]) {
             return "keyboard"
         }
         return "keyboard"
