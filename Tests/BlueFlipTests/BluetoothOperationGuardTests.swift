@@ -1682,6 +1682,201 @@ final class BluetoothOperationGuardTests: XCTestCase {
         XCTAssertTrue(manager.status.isEmpty)
         XCTAssertFalse(manager.statusIsError)
     }
+
+    func testForgetUnpairedDevicePopulatesUndoAndRestoresPrimarySlot() {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let secondAddress = "11-22-33-44-55-66"
+        let primaryDevice = RememberedDevice(
+            address: sampleAddress,
+            name: "Keychron K2",
+            category: .input,
+            symbolName: "keyboard"
+        )
+        let secondaryDevice = RememberedDevice(
+            address: secondAddress,
+            name: "MX Master 3",
+            category: .input,
+            symbolName: "computermouse"
+        )
+        var statusEvents: [(String, Bool)] = []
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in nil },
+            pairedDevicesProvider: { [] },
+            remembered: [primaryDevice, secondaryDevice],
+            hiddenAddresses: [sampleAddress],
+            onStatusChange: { text, notify in
+                statusEvents.append((text, notify))
+            }
+        )
+        manager.refresh()
+
+        XCTAssertNil(manager.lastForgottenUnpaired)
+        XCTAssertEqual(manager.primaryRememberedName, "Keychron K2")
+
+        manager.forget(sampleAddress)
+
+        XCTAssertEqual(manager.remembered, [secondaryDevice])
+        XCTAssertEqual(manager.primaryRememberedName, "MX Master 3")
+        XCTAssertEqual(
+            manager.lastForgottenUnpaired,
+            ForgottenUnpairedDevice(device: primaryDevice, originalIndex: 0)
+        )
+
+        manager.undoForgetUnpaired()
+
+        XCTAssertNil(manager.lastForgottenUnpaired)
+        XCTAssertEqual(manager.remembered, [primaryDevice, secondaryDevice])
+        XCTAssertEqual(manager.primaryRememberedName, "Keychron K2")
+        XCTAssertFalse(manager.isHidden(sampleAddress))
+        XCTAssertEqual(manager.status, "Restored Keychron K2")
+        XCTAssertFalse(manager.statusIsError)
+        XCTAssertEqual(statusEvents.last?.0, "Restored Keychron K2")
+        XCTAssertEqual(statusEvents.last?.1, false)
+    }
+
+    func testUndoForgetUnpairedRestoresOriginalNonZeroIndexAndClampsIfListShrank() {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let first = RememberedDevice(address: "11-11-11-11-11-11", name: "First")
+        let second = RememberedDevice(
+            address: "22-22-22-22-22-22",
+            name: "Second",
+            category: .input,
+            symbolName: "keyboard"
+        )
+        let third = RememberedDevice(address: "33-33-33-33-33-33", name: "Third")
+        let pairedSecond = DeviceInfo(
+            address: second.address,
+            name: second.name,
+            isConnected: false,
+            category: .input,
+            symbolName: "keyboard"
+        )
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in nil },
+            pairedDevicesProvider: { [pairedSecond] },
+            remembered: [first, second, third]
+        )
+        manager.refresh()
+
+        // Forget unpaired device at index 2 and restore it to its exact original index.
+        manager.forget(third.address)
+        XCTAssertEqual(
+            manager.lastForgottenUnpaired,
+            ForgottenUnpairedDevice(device: third, originalIndex: 2)
+        )
+        XCTAssertEqual(manager.remembered, [first, second])
+
+        manager.undoForgetUnpaired()
+        XCTAssertNil(manager.lastForgottenUnpaired)
+        XCTAssertEqual(manager.remembered, [first, second, third])
+
+        // Forget unpaired device at index 2 again, then forget paired device at index 1 so list shrinks.
+        manager.forget(third.address)
+        manager.forget(second.address)
+        XCTAssertEqual(manager.remembered, [first])
+        XCTAssertEqual(
+            manager.lastForgottenUnpaired,
+            ForgottenUnpairedDevice(device: third, originalIndex: 2)
+        )
+
+        // Undo clamps index 2 -> count (1) safely.
+        manager.undoForgetUnpaired()
+        XCTAssertNil(manager.lastForgottenUnpaired)
+        XCTAssertEqual(manager.remembered, [first, third])
+        XCTAssertEqual(manager.status, "Restored Third")
+        XCTAssertFalse(manager.statusIsError)
+    }
+
+    func testForgetPairedDeviceDoesNotPopulateLastForgottenUnpaired() {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let pairedDevice = DeviceInfo(
+            address: sampleAddress,
+            name: "Keychron K2",
+            isConnected: true,
+            category: .input,
+            symbolName: "keyboard"
+        )
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in nil },
+            pairedDevicesProvider: { [pairedDevice] },
+            remembered: [RememberedDevice(address: sampleAddress, name: "Keychron K2")]
+        )
+        manager.refresh()
+
+        manager.forget(sampleAddress)
+
+        XCTAssertTrue(manager.remembered.isEmpty)
+        XCTAssertNil(manager.lastForgottenUnpaired)
+    }
+
+    func testDismissUndoForgetClearsPendingUndoWithoutRestoring() {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let unpaired = RememberedDevice(address: sampleAddress, name: "Keychron K2")
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in nil },
+            pairedDevicesProvider: { [] },
+            remembered: [unpaired]
+        )
+        manager.refresh()
+
+        manager.forget(sampleAddress)
+        XCTAssertEqual(
+            manager.lastForgottenUnpaired,
+            ForgottenUnpairedDevice(device: unpaired, originalIndex: 0)
+        )
+
+        manager.dismissUndoForget()
+
+        XCTAssertNil(manager.lastForgottenUnpaired)
+        XCTAssertTrue(manager.remembered.isEmpty)
+        XCTAssertTrue(manager.status.isEmpty)
+
+        // Repeated dismiss when already nil emits no spurious objectWillChange.
+        var changeCount = 0
+        let cancellable = manager.objectWillChange.sink {
+            changeCount += 1
+        }
+        defer { cancellable.cancel() }
+        manager.dismissUndoForget()
+        XCTAssertEqual(changeCount, 0)
+    }
+
+    func testReRememberingSameAddressClearsLastForgottenUnpaired() {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let otherAddress = "11-22-33-44-55-66"
+        let unpaired = RememberedDevice(address: sampleAddress, name: "Keychron K2")
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in nil },
+            pairedDevicesProvider: { [] },
+            remembered: [unpaired]
+        )
+        manager.refresh()
+
+        manager.forget(sampleAddress)
+        XCTAssertEqual(
+            manager.lastForgottenUnpaired,
+            ForgottenUnpairedDevice(device: unpaired, originalIndex: 0)
+        )
+
+        // Remembering a different device preserves the pending undo banner.
+        manager.remember(address: otherAddress, name: "AirPods Pro")
+        XCTAssertEqual(
+            manager.lastForgottenUnpaired,
+            ForgottenUnpairedDevice(device: unpaired, originalIndex: 0)
+        )
+
+        // Re-remembering the same address (even in colon-separated uppercase format) clears it.
+        manager.remember(address: "AA:BB:CC:DD:EE:FF", name: "Keychron K2")
+        XCTAssertNil(manager.lastForgottenUnpaired)
+        XCTAssertTrue(manager.isRemembered(sampleAddress))
+    }
 }
 
 @MainActor

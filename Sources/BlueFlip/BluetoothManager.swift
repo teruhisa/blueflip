@@ -162,6 +162,12 @@ final class IOBluetoothDeviceController: BluetoothDeviceControlling {
     }
 }
 
+/// Captures a recently forgotten unpaired remembered device and its original slot so Undo can restore it.
+struct ForgottenUnpairedDevice: Equatable {
+    let device: RememberedDevice
+    let originalIndex: Int
+}
+
 @MainActor
 final class BluetoothManager: NSObject, ObservableObject {
     static let shared = BluetoothManager()
@@ -176,6 +182,7 @@ final class BluetoothManager: NSObject, ObservableObject {
     @Published private(set) var status: String = ""
     @Published private(set) var statusIsError: Bool = false
     @Published private(set) var bluetoothAccessState: BluetoothAccessState
+    @Published private(set) var lastForgottenUnpaired: ForgottenUnpairedDevice? = nil
 
     private var timer: Timer?
     private var connectNote: IOBluetoothUserNotification?
@@ -624,6 +631,9 @@ final class BluetoothManager: NSObject, ObservableObject {
             category: live?.category,
             symbolName: live?.symbolName
         ))
+        if let forgotten = lastForgottenUnpaired, canonicalAddress(forgotten.device.address) == addr {
+            lastForgottenUnpaired = nil
+        }
         if liveHardwareEnabled {
             RememberedStore.save(remembered)
         }
@@ -634,10 +644,36 @@ final class BluetoothManager: NSObject, ObservableObject {
 
     func forget(_ address: String) {
         let addr = canonicalAddress(address)
+        guard let index = remembered.firstIndex(where: { canonicalAddress($0.address) == addr }) else { return }
+        let removed = remembered[index]
+        if info(for: addr) == nil {
+            lastForgottenUnpaired = ForgottenUnpairedDevice(device: removed, originalIndex: index)
+        }
         remembered.removeAll { canonicalAddress($0.address) == addr }
         if liveHardwareEnabled {
             RememberedStore.save(remembered)
         }
+    }
+
+    func undoForgetUnpaired() {
+        guard let forgotten = lastForgottenUnpaired else { return }
+        lastForgottenUnpaired = nil
+        let addr = canonicalAddress(forgotten.device.address)
+        guard !isRemembered(addr) else { return }
+        let insertionIndex = max(0, min(forgotten.originalIndex, remembered.count))
+        remembered.insert(forgotten.device, at: insertionIndex)
+        if liveHardwareEnabled {
+            RememberedStore.save(remembered)
+        }
+        if hiddenAddresses.remove(addr) != nil, liveHardwareEnabled {
+            HiddenDevicesStore.save(hiddenAddresses)
+        }
+        setStatus("Restored \(forgotten.device.name)", notify: false)
+    }
+
+    func dismissUndoForget() {
+        guard lastForgottenUnpaired != nil else { return }
+        lastForgottenUnpaired = nil
     }
 
     func setPrimaryRemembered(_ address: String) {

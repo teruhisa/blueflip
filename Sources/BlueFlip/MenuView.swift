@@ -24,6 +24,10 @@ struct MenuView: View {
 
             Divider()
 
+            if let forgotten = bt.lastForgottenUnpaired {
+                undoForgetBanner(forgotten)
+            }
+
             if !bt.status.isEmpty {
                 statusLine
             }
@@ -128,6 +132,39 @@ struct MenuView: View {
             bt.refresh()
             loginItem.refresh(status: SMAppService.mainApp.status)
         }
+    }
+
+    private func undoForgetBanner(_ forgotten: ForgottenUnpairedDevice) -> some View {
+        HStack(spacing: 8) {
+            Text("Removed unpaired \(Text(forgotten.device.name).bold())")
+                .font(.caption)
+                .lineLimit(1)
+                .help("Removed unpaired \(forgotten.device.name)")
+            Spacer(minLength: 4)
+            Button("Undo") {
+                bt.undoForgetUnpaired()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .help("Restore \(forgotten.device.name)")
+            Button {
+                bt.dismissUndoForget()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss undo banner")
+            .accessibilityLabel("Dismiss undo banner")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(Color.orange.opacity(0.38), lineWidth: 1)
+        )
     }
 
     @ViewBuilder
