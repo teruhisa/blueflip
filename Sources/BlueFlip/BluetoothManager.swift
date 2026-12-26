@@ -66,15 +66,33 @@ struct AlwaysAllowedBluetoothAuthorizationChecker: BluetoothAuthorizationCheckin
     var isBluetoothPermissionDenied: Bool { false }
 }
 
-/// Pure decision helper for guarding Bluetooth operations against a powered-off host radio.
+/// Pure decision helper for guarding Bluetooth operations against unavailable host access.
 enum BluetoothOperationGuard {
     static let radioOffBeforeActionMessage =
         "Bluetooth is turned off. Turn on Bluetooth to connect or switch devices."
     static let radioOffMidAttemptMessage =
         "Bluetooth is turned off. Turn on Bluetooth and try again."
+    static let permissionDeniedMessage =
+        "Bluetooth access denied. Allow BlueFlip in System Settings → Privacy & Security → Bluetooth."
 
     static func preflightError(isBluetoothPoweredOn: Bool) -> String? {
-        isBluetoothPoweredOn ? nil : radioOffBeforeActionMessage
+        preflightError(
+            accessState: BluetoothAccessState.resolve(
+                isBluetoothPoweredOn: isBluetoothPoweredOn,
+                isPermissionDenied: false
+            )
+        )
+    }
+
+    static func preflightError(accessState: BluetoothAccessState) -> String? {
+        switch accessState {
+        case .ready:
+            return nil
+        case .poweredOff:
+            return radioOffBeforeActionMessage
+        case .permissionDenied:
+            return permissionDeniedMessage
+        }
     }
 
     static func canUnpairAfterFailedReconnect(isBluetoothPoweredOn: Bool) -> Bool {
@@ -567,6 +585,7 @@ final class BluetoothManager: NSObject, ObservableObject {
 
     func handleSystemWake() {
         refresh()
+        guard !authorizationChecker.isBluetoothPermissionDenied else { return }
         guard autoConnectOnWake, !activeAutoConnectAddresses.isEmpty else { return }
         wakeAutoConnector.triggerWakeProbe(
             addresses: { [weak self] in
@@ -850,7 +869,14 @@ final class BluetoothManager: NSObject, ObservableObject {
                      _ work: @escaping @MainActor (any BluetoothDeviceControlling) async throws -> String) {
         let addr = canonicalAddress(address)
         guard !busy.contains(addr) else { return }
-        if let errorMessage = BluetoothOperationGuard.preflightError(isBluetoothPoweredOn: isBluetoothPoweredOn) {
+        let currentAccessState = BluetoothAccessState.resolve(
+            isBluetoothPoweredOn: isBluetoothPoweredOn,
+            isPermissionDenied: authorizationChecker.isBluetoothPermissionDenied
+        )
+        if currentAccessState != bluetoothAccessState {
+            bluetoothAccessState = currentAccessState
+        }
+        if let errorMessage = BluetoothOperationGuard.preflightError(accessState: currentAccessState) {
             setStatus(errorMessage, notify: true, isError: true)
             return
         }

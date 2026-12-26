@@ -1877,6 +1877,149 @@ final class BluetoothOperationGuardTests: XCTestCase {
         XCTAssertNil(manager.lastForgottenUnpaired)
         XCTAssertTrue(manager.isRemembered(sampleAddress))
     }
+
+    func testOperationGuardPreflightErrorByAccessState() {
+        XCTAssertNil(BluetoothOperationGuard.preflightError(accessState: .ready))
+        XCTAssertEqual(
+            BluetoothOperationGuard.preflightError(accessState: .poweredOff),
+            BluetoothOperationGuard.radioOffBeforeActionMessage
+        )
+        XCTAssertEqual(
+            BluetoothOperationGuard.preflightError(accessState: .permissionDenied),
+            BluetoothOperationGuard.permissionDeniedMessage
+        )
+    }
+
+    func testActionsFailFastWhenBluetoothPermissionDeniedEvenIfPoweredOn() {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let auth = MockBluetoothAuthorizationChecker(isBluetoothPermissionDenied: true)
+        let device = MockBluetoothDeviceController(address: sampleAddress, connected: false, paired: true)
+        var lookupCount = 0
+        var notifications: [(String, Bool)] = []
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            authorizationChecker: auth,
+            deviceProvider: { _ in
+                lookupCount += 1
+                return device
+            },
+            remembered: [RememberedDevice(address: sampleAddress, name: "Keychron K2")],
+            onStatusChange: { text, notify in
+                notifications.append((text, notify))
+            }
+        )
+
+        XCTAssertTrue(manager.isBluetoothPoweredOn)
+        XCTAssertEqual(manager.bluetoothAccessState, .permissionDenied)
+
+        let actions: [(String, () -> Void)] = [
+            ("grab", { manager.grab(self.sampleAddress) }),
+            ("grabPrimary", { manager.grabPrimary() }),
+            ("release", { manager.release(self.sampleAddress) }),
+            ("releasePrimary", { manager.releasePrimary() }),
+            ("connect", { manager.connect(self.sampleAddress) }),
+            ("disconnect", { manager.disconnect(self.sampleAddress) }),
+        ]
+
+        for (index, (label, action)) in actions.enumerated() {
+            manager.clearStatus()
+            action()
+
+            XCTAssertTrue(manager.busy.isEmpty, "\(label) must not mark address busy")
+            XCTAssertEqual(lookupCount, 0, "\(label) must not invoke deviceProvider")
+            XCTAssertTrue(device.openCalls.isEmpty, "\(label) must not open connection")
+            XCTAssertEqual(device.closeCallCount, 0, "\(label) must not close connection")
+            XCTAssertEqual(device.unpairCallCount, 0, "\(label) must not unpair")
+            XCTAssertTrue(device.pairCalls.isEmpty, "\(label) must not pair")
+            XCTAssertEqual(manager.status, BluetoothOperationGuard.permissionDeniedMessage, "\(label) status")
+            XCTAssertTrue(manager.statusIsError, "\(label) must set statusIsError")
+            XCTAssertEqual(notifications.count, index + 1, "\(label) must notify")
+            XCTAssertEqual(notifications.last?.0, BluetoothOperationGuard.permissionDeniedMessage)
+            XCTAssertEqual(notifications.last?.1, true)
+        }
+    }
+
+    func testPermissionRevokedBeforeRefreshUpdatesAccessStateAndFailsFast() {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let auth = MockBluetoothAuthorizationChecker(isBluetoothPermissionDenied: false)
+        let device = MockBluetoothDeviceController(address: sampleAddress, connected: false, paired: true)
+        var lookupCount = 0
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            authorizationChecker: auth,
+            deviceProvider: { _ in
+                lookupCount += 1
+                return device
+            },
+            remembered: [RememberedDevice(address: sampleAddress, name: "Keychron K2")]
+        )
+
+        XCTAssertEqual(manager.bluetoothAccessState, .ready)
+
+        // Revoke permission without calling refresh() first (simulating hotkey press between poll ticks).
+        auth.isBluetoothPermissionDenied = true
+        manager.grabPrimary()
+
+        XCTAssertEqual(manager.bluetoothAccessState, .permissionDenied)
+        XCTAssertTrue(manager.busy.isEmpty)
+        XCTAssertEqual(lookupCount, 0)
+        XCTAssertEqual(device.unpairCallCount, 0)
+        XCTAssertEqual(manager.status, BluetoothOperationGuard.permissionDeniedMessage)
+        XCTAssertTrue(manager.statusIsError)
+    }
+
+    func testHandleSystemWakeSkipsProbingWhenBluetoothPermissionDenied() async {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let auth = MockBluetoothAuthorizationChecker(isBluetoothPermissionDenied: true)
+        let prober = MockWakeProber(
+            pairedAddresses: [sampleAddress],
+            connectedAddresses: []
+        )
+        let connector = WakeAutoConnector(
+            prober: prober,
+            config: .init(
+                settleDelay: 0,
+                powerWaitAttempts: 1,
+                powerWaitInterval: 0,
+                maxRounds: 1,
+                connectTimeout: 1,
+                retryDelay: 0
+            )
+        )
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            authorizationChecker: auth,
+            deviceProvider: { _ in nil },
+            pairedDevicesProvider: { [sampleAddress] in
+                [
+                    DeviceInfo(
+                        address: sampleAddress,
+                        name: "AirPods Pro",
+                        isConnected: false,
+                        category: .audio,
+                        symbolName: "airpodspro"
+                    ),
+                ]
+            },
+            remembered: [RememberedDevice(address: sampleAddress, name: "AirPods Pro")],
+            autoConnectOnWake: true,
+            autoConnectAddresses: [sampleAddress],
+            wakeAutoConnector: connector,
+            isMacActive: { true }
+        )
+
+        manager.handleSystemWake()
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+
+        XCTAssertEqual(manager.bluetoothAccessState, .permissionDenied)
+        XCTAssertTrue(manager.wakeProbing.isEmpty)
+        XCTAssertTrue(prober.openedAddresses.isEmpty)
+    }
 }
 
 @MainActor

@@ -405,7 +405,7 @@ struct MenuView: View {
     private func deviceRow(_ d: ManagedDevice) -> some View {
         let busy = bt.busy.contains(d.address)
         let probing = bt.wakeProbing.contains(d.address)
-        let radioOff = !bt.isBluetoothPoweredOn
+        let accessUnavailable = bt.bluetoothAccessState != .ready
         return HStack {
             statusDot(isPaired: d.isPaired, isConnected: d.isConnected)
             VStack(alignment: .leading, spacing: 0) {
@@ -450,15 +450,15 @@ struct MenuView: View {
             }
             if d.isSwitchable {
                 Button("Grab") { bt.grab(d.address) }
-                    .disabled(radioOff || busy || d.isConnected)
+                    .disabled(accessUnavailable || busy || d.isConnected)
                 Button("Release") { bt.release(d.address) }
-                    .disabled(radioOff || busy || !d.isPaired)
+                    .disabled(accessUnavailable || busy || !d.isPaired)
             } else if d.isConnected {
                 Button("Disconnect") { bt.disconnect(d.address) }
-                    .disabled(radioOff || busy)
+                    .disabled(accessUnavailable || busy)
             } else {
                 Button("Connect") { bt.connect(d.address) }
-                    .disabled(radioOff || busy)
+                    .disabled(accessUnavailable || busy)
             }
             autoConnectButton(for: d)
             Button {

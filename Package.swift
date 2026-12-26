@@ -15,6 +15,7 @@ let package = Package(
             ],
             path: "Sources/BlueFlip",
             linkerSettings: [
+                .linkedFramework("CoreBluetooth"),
                 .linkedFramework("IOBluetooth"),
                 .linkedFramework("Carbon"),
                 .linkedFramework("ServiceManagement"),
