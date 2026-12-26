@@ -4,6 +4,7 @@ import SwiftUI
 struct MenuView: View {
     @EnvironmentObject var bt: BluetoothManager
     @EnvironmentObject var updater: AppUpdater
+    @ObservedObject private var hotKeys = HotKeyCenter.shared
     @State private var categoryCollapseOverrides: [DeviceCategory: Bool] = [:]
     @State private var deviceListContentHeight: CGFloat = 0
     @State private var showHidden = false
@@ -20,10 +21,19 @@ struct MenuView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Text(bt.remembered.isEmpty
-                 ? "Star (☆) a device to enable Grab/Release & hotkeys"
-                 : "⌃⌥⌘G grab · ⌃⌥⌘R release (first ★ device)")
-                .font(.caption2).foregroundStyle(.tertiary)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(bt.remembered.isEmpty
+                     ? "Star (☆) a device to enable Grab/Release & hotkeys"
+                     : "⌃⌥⌘G grab · ⌃⌥⌘R release (first ★ device)")
+                    .font(.caption2).foregroundStyle(.tertiary)
+
+                if !hotKeys.failedShortcuts.isEmpty {
+                    Text("Shortcut unavailable: \(hotKeys.failedShortcuts.joined(separator: ", ")) (used by another app)")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
 
             VStack(alignment: .leading, spacing: 6) {
                 Toggle("Auto-connect on wake", isOn: Binding(
