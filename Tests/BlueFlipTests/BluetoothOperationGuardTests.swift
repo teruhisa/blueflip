@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import IOBluetooth
 import XCTest
@@ -649,5 +650,215 @@ final class BluetoothOperationGuardTests: XCTestCase {
         )
         XCTAssertFalse(manager.status.contains("0x00000000"))
         XCTAssertTrue(manager.status.contains("0xE00002D6"))
+    }
+
+    func testRefreshEmitsNoObjectWillChangeWhenPairedDevicesAreUnchanged() {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let secondAddress = "11-22-33-44-55-66"
+        var snapshot = [
+            DeviceInfo(
+                address: sampleAddress,
+                name: "Keychron K2",
+                isConnected: true,
+                category: .input,
+                symbolName: "keyboard"
+            ),
+            DeviceInfo(
+                address: secondAddress,
+                name: "AirPods Pro",
+                isConnected: false,
+                category: .audio,
+                symbolName: "airpodspro"
+            ),
+        ]
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in nil },
+            pairedDevicesProvider: { snapshot },
+            remembered: [
+                RememberedDevice(
+                    address: sampleAddress,
+                    name: "Keychron K2",
+                    category: .input,
+                    symbolName: "keyboard"
+                ),
+            ]
+        )
+
+        // Initial populate
+        manager.refresh()
+        XCTAssertEqual(manager.paired.map(\.address), [secondAddress, sampleAddress])
+
+        var changeCount = 0
+        let cancellable = manager.objectWillChange.sink {
+            changeCount += 1
+        }
+        defer { cancellable.cancel() }
+
+        // Repeated refreshes with identical state (including reversed raw order) emit nothing
+        manager.refresh()
+        snapshot.reverse()
+        manager.refresh()
+        manager.refresh()
+
+        XCTAssertEqual(changeCount, 0)
+        XCTAssertEqual(manager.paired.map(\.address), [secondAddress, sampleAddress])
+    }
+
+    func testRefreshEmitsObjectWillChangeAndUpdatesPairedWhenConnectionStateChanges() {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        var isConnected = false
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in nil },
+            pairedDevicesProvider: { [sampleAddress] in
+                [
+                    DeviceInfo(
+                        address: sampleAddress,
+                        name: "Keychron K2",
+                        isConnected: isConnected,
+                        category: .input,
+                        symbolName: "keyboard"
+                    ),
+                ]
+            }
+        )
+
+        manager.refresh()
+        XCTAssertEqual(manager.paired.first?.isConnected, false)
+
+        var changeCount = 0
+        let cancellable = manager.objectWillChange.sink {
+            changeCount += 1
+        }
+        defer { cancellable.cancel() }
+
+        // No change yet
+        manager.refresh()
+        XCTAssertEqual(changeCount, 0)
+
+        // Transition to connected
+        isConnected = true
+        manager.refresh()
+        XCTAssertEqual(changeCount, 1)
+        XCTAssertEqual(manager.paired.first?.isConnected, true)
+
+        // Idle while connected
+        manager.refresh()
+        XCTAssertEqual(changeCount, 1)
+
+        // Transition back to disconnected
+        isConnected = false
+        manager.refresh()
+        XCTAssertEqual(changeCount, 2)
+        XCTAssertEqual(manager.paired.first?.isConnected, false)
+    }
+
+    func testRefreshBatchesRememberedMetadataUpdatesIntoSingleChange() {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let pairedSnapshot = [
+            DeviceInfo(
+                address: sampleAddress,
+                name: "Keychron K2 Pro",
+                isConnected: false,
+                category: .input,
+                symbolName: "keyboard"
+            ),
+        ]
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in nil },
+            pairedDevicesProvider: { pairedSnapshot },
+            remembered: [
+                RememberedDevice(
+                    address: sampleAddress,
+                    name: "Old Name",
+                    category: nil,
+                    symbolName: nil
+                ),
+            ]
+        )
+
+        var changeCount = 0
+        let cancellable = manager.objectWillChange.sink {
+            changeCount += 1
+        }
+        defer { cancellable.cancel() }
+
+        // 1 emission for `paired`, 1 batched emission for all 3 updated `remembered` fields (not 3 separate ones)
+        manager.refresh()
+        XCTAssertEqual(changeCount, 2)
+        XCTAssertEqual(manager.remembered.first?.name, "Keychron K2 Pro")
+        XCTAssertEqual(manager.remembered.first?.category, .input)
+        XCTAssertEqual(manager.remembered.first?.symbolName, "keyboard")
+
+        // Subsequent idle refreshes emit nothing
+        manager.refresh()
+        manager.refresh()
+        XCTAssertEqual(changeCount, 2)
+    }
+
+    func testRefreshRegistersDisconnectNotificationsWithoutDuplicatesAndPrunesDisconnected() {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let secondAddress = "11-22-33-44-55-66"
+        var connectedA = true
+        var connectedB = false
+        var registeredAddresses: [String] = []
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in nil },
+            pairedDevicesProvider: { [sampleAddress] in
+                [
+                    DeviceInfo(
+                        address: sampleAddress,
+                        name: "Keychron K2",
+                        isConnected: connectedA,
+                        category: .input,
+                        symbolName: "keyboard"
+                    ),
+                    DeviceInfo(
+                        address: secondAddress,
+                        name: "AirPods Pro",
+                        isConnected: connectedB,
+                        category: .audio,
+                        symbolName: "airpodspro"
+                    ),
+                ]
+            },
+            disconnectNotificationRegistrar: { address in
+                registeredAddresses.append(address)
+                return true
+            }
+        )
+
+        // Startup refresh registers already-connected device A only
+        manager.refresh()
+        XCTAssertEqual(registeredAddresses, [sampleAddress])
+        XCTAssertEqual(manager.disconnectNotificationAddresses, [sampleAddress])
+
+        // Repeated refresh while connected does not duplicate registration
+        manager.refresh()
+        XCTAssertEqual(registeredAddresses, [sampleAddress])
+
+        // Newly connected device B gets registered on refresh
+        connectedB = true
+        manager.refresh()
+        XCTAssertEqual(registeredAddresses, [sampleAddress, secondAddress])
+        XCTAssertEqual(manager.disconnectNotificationAddresses, [sampleAddress, secondAddress])
+
+        // Disconnected device A is pruned from tracking
+        connectedA = false
+        manager.refresh()
+        XCTAssertEqual(manager.disconnectNotificationAddresses, [secondAddress])
+
+        // Reconnecting device A registers a fresh disconnect notification
+        connectedA = true
+        manager.refresh()
+        XCTAssertEqual(registeredAddresses, [sampleAddress, secondAddress, sampleAddress])
+        XCTAssertEqual(manager.disconnectNotificationAddresses, [sampleAddress, secondAddress])
     }
 }

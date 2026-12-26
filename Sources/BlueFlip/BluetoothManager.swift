@@ -106,10 +106,14 @@ final class BluetoothManager: NSObject, ObservableObject {
 
     private var timer: Timer?
     private var connectNote: IOBluetoothUserNotification?
+    private(set) var disconnectNotificationAddresses: Set<String> = []
+    private var disconnectNotifications: [String: IOBluetoothUserNotification] = [:]
     private let wakeObserver = WakeObserver()
     private let wakeAutoConnector = WakeAutoConnector()
     private let powerChecker: BluetoothPowerChecking
     private let deviceProvider: @MainActor (String) -> (any BluetoothDeviceControlling)?
+    private let pairedDevicesProvider: (@MainActor () -> [DeviceInfo])?
+    private let disconnectNotificationRegistrar: (@MainActor (String) -> Bool)?
     private let liveHardwareEnabled: Bool
     private let disconnectPollDelay: Duration
     private let postReleaseDelay: Duration
@@ -132,6 +136,8 @@ final class BluetoothManager: NSObject, ObservableObject {
         self.deviceProvider = { address in
             IOBluetoothDevice(addressString: address).map(IOBluetoothDeviceController.init)
         }
+        self.pairedDevicesProvider = nil
+        self.disconnectNotificationRegistrar = nil
         self.liveHardwareEnabled = true
         self.disconnectPollDelay = .milliseconds(50)
         self.postReleaseDelay = .milliseconds(500)
@@ -140,9 +146,9 @@ final class BluetoothManager: NSObject, ObservableObject {
         self.pairDeadline = 25
         self.onStatusChange = nil
         super.init()
-        refresh()
         connectNote = IOBluetoothDevice.register(forConnectNotifications: self,
                                                  selector: #selector(deviceConnected(_:device:)))
+        refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
         }
@@ -151,6 +157,8 @@ final class BluetoothManager: NSObject, ObservableObject {
     init(
         powerChecker: BluetoothPowerChecking,
         deviceProvider: @escaping @MainActor (String) -> (any BluetoothDeviceControlling)?,
+        pairedDevicesProvider: @escaping @MainActor () -> [DeviceInfo] = { [] },
+        disconnectNotificationRegistrar: (@MainActor (String) -> Bool)? = nil,
         remembered: [RememberedDevice] = [],
         disconnectPollDelay: Duration = .zero,
         postReleaseDelay: Duration = .zero,
@@ -165,6 +173,8 @@ final class BluetoothManager: NSObject, ObservableObject {
         self.autoConnectAddresses = []
         self.powerChecker = powerChecker
         self.deviceProvider = deviceProvider
+        self.pairedDevicesProvider = pairedDevicesProvider
+        self.disconnectNotificationRegistrar = disconnectNotificationRegistrar
         self.liveHardwareEnabled = false
         self.disconnectPollDelay = disconnectPollDelay
         self.postReleaseDelay = postReleaseDelay
@@ -176,56 +186,139 @@ final class BluetoothManager: NSObject, ObservableObject {
     }
 
     @objc private func deviceConnected(_ note: IOBluetoothUserNotification, device: IOBluetoothDevice) {
-        device.register(forDisconnectNotification: self, selector: #selector(deviceDisconnected(_:device:)))
+        registerDisconnectNotificationIfNeeded(for: device)
         refresh()
     }
 
     @objc private func deviceDisconnected(_ note: IOBluetoothUserNotification, device: IOBluetoothDevice) {
         note.unregister()
+        if let address = normalizedAddress(for: device) {
+            disconnectNotificationAddresses.remove(address)
+            if let stored = disconnectNotifications.removeValue(forKey: address), stored !== note {
+                stored.unregister()
+            }
+        } else if let matchedAddress = disconnectNotifications.first(where: { $0.value === note })?.key {
+            disconnectNotificationAddresses.remove(matchedAddress)
+            disconnectNotifications.removeValue(forKey: matchedAddress)
+        }
         refresh()
+    }
+
+    private func normalizedAddress(for device: IOBluetoothDevice) -> String? {
+        guard let addr = device.addressString else { return nil }
+        let normalized = normalizeAddress(addr) ?? addr.lowercased()
+        return normalized.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : normalized
+    }
+
+    private func registerDisconnectNotificationIfNeeded(
+        for device: IOBluetoothDevice,
+        normalizedAddress: String? = nil
+    ) {
+        guard let address = normalizedAddress ?? self.normalizedAddress(for: device) else { return }
+        guard !disconnectNotificationAddresses.contains(address) else { return }
+        guard let note = device.register(
+            forDisconnectNotification: self,
+            selector: #selector(deviceDisconnected(_:device:))
+        ) else {
+            return
+        }
+        disconnectNotificationAddresses.insert(address)
+        disconnectNotifications[address] = note
+    }
+
+    private func syncDisconnectNotifications(
+        for pairedDevices: [DeviceInfo],
+        liveConnectedDevices: [String: IOBluetoothDevice]
+    ) {
+        let connectedAddresses = Set(pairedDevices.lazy.filter(\.isConnected).map(\.address))
+
+        let staleAddresses = disconnectNotificationAddresses.subtracting(connectedAddresses)
+        for address in staleAddresses {
+            disconnectNotificationAddresses.remove(address)
+            disconnectNotifications.removeValue(forKey: address)?.unregister()
+        }
+
+        for device in pairedDevices where device.isConnected {
+            guard !disconnectNotificationAddresses.contains(device.address) else { continue }
+            if let registrar = disconnectNotificationRegistrar {
+                if registrar(device.address) {
+                    disconnectNotificationAddresses.insert(device.address)
+                }
+            } else if let ioDevice = liveConnectedDevices[device.address] {
+                registerDisconnectNotificationIfNeeded(for: ioDevice, normalizedAddress: device.address)
+            }
+        }
     }
 
     // MARK: - State
 
     func refresh() {
-        let devices = (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice]) ?? []
-        let mapped: [DeviceInfo] = devices.compactMap { d in
-            guard let addr = d.addressString else { return nil }
-            let normalizedAddress = normalizeAddress(addr) ?? addr.lowercased()
-            guard !normalizedAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                return nil
+        let mapped: [DeviceInfo]
+        let liveConnectedDevices: [String: IOBluetoothDevice]
+
+        if let pairedDevicesProvider {
+            mapped = pairedDevicesProvider()
+            liveConnectedDevices = [:]
+        } else {
+            let devices = (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice]) ?? []
+            var infos: [DeviceInfo] = []
+            var connectedByAddress: [String: IOBluetoothDevice] = [:]
+            for d in devices {
+                guard let normalizedAddress = normalizedAddress(for: d) else { continue }
+                let isConnected = d.isConnected()
+                if isConnected {
+                    connectedByAddress[normalizedAddress] = d
+                }
+                let classification = DeviceCategoryClassifier.classify(BluetoothDeviceDescriptor(device: d))
+                infos.append(DeviceInfo(
+                    address: normalizedAddress,
+                    name: d.name ?? normalizedAddress,
+                    isConnected: isConnected,
+                    category: classification.category,
+                    symbolName: classification.symbolName
+                ))
             }
-            let classification = DeviceCategoryClassifier.classify(BluetoothDeviceDescriptor(device: d))
-            return DeviceInfo(
-                address: normalizedAddress,
-                name: d.name ?? normalizedAddress,
-                isConnected: d.isConnected(),
-                category: classification.category,
-                symbolName: classification.symbolName
-            )
+            mapped = infos
+            liveConnectedDevices = connectedByAddress
         }
-        paired = DeviceCategoryGrouper.deduplicatePaired(mapped)
-            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+
+        let newPaired = DeviceCategoryGrouper.deduplicatePaired(mapped)
+            .sorted {
+                let cmp = $0.name.localizedCaseInsensitiveCompare($1.name)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return $0.address < $1.address
+            }
+        if newPaired != paired {
+            paired = newPaired
+        }
+
+        syncDisconnectNotifications(for: newPaired, liveConnectedDevices: liveConnectedDevices)
 
         // Keep remembered names and classification metadata fresh while paired.
+        var updatedRemembered = remembered
         var changed = false
-        for i in remembered.indices {
-            if let p = paired.first(where: { $0.address == remembered[i].address }) {
-                if p.name != remembered[i].name {
-                    remembered[i].name = p.name
+        for i in updatedRemembered.indices {
+            if let p = newPaired.first(where: { $0.address == updatedRemembered[i].address }) {
+                if p.name != updatedRemembered[i].name {
+                    updatedRemembered[i].name = p.name
                     changed = true
                 }
-                if p.category != remembered[i].category {
-                    remembered[i].category = p.category
+                if p.category != updatedRemembered[i].category {
+                    updatedRemembered[i].category = p.category
                     changed = true
                 }
-                if p.symbolName != remembered[i].symbolName {
-                    remembered[i].symbolName = p.symbolName
+                if p.symbolName != updatedRemembered[i].symbolName {
+                    updatedRemembered[i].symbolName = p.symbolName
                     changed = true
                 }
             }
         }
-        if changed { RememberedStore.save(remembered) }
+        if changed {
+            remembered = updatedRemembered
+            if liveHardwareEnabled {
+                RememberedStore.save(updatedRemembered)
+            }
+        }
     }
 
     func info(for address: String) -> DeviceInfo? { paired.first { $0.address == address } }
