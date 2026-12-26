@@ -448,8 +448,9 @@ final class BluetoothOperationGuardTests: XCTestCase {
 
         XCTAssertEqual(device.openCalls.count, 1)
         XCTAssertTrue(manager.busy.isEmpty)
-        XCTAssertEqual(finalStatus, "Could not connect (0x0000000B)")
-        XCTAssertEqual(manager.status, "Could not connect (0x0000000B)")
+        XCTAssertEqual(finalStatus, "Could not connect Keychron K2: connection failed (0x0000000B)")
+        XCTAssertEqual(manager.status, "Could not connect Keychron K2: connection failed (0x0000000B)")
+        XCTAssertTrue(manager.statusIsError)
     }
 
     func testGrabSucceedsWithoutUnpairingWhenOpenConnectionReturnsConnectionAlreadyExistsAndDeviceIsConnected() async {
@@ -656,10 +657,11 @@ final class BluetoothOperationGuardTests: XCTestCase {
         XCTAssertEqual(finalNotification?.1, true)
         XCTAssertEqual(
             finalNotification?.0,
-            "Could not pair Keychron K2 (0xE00002D6). Release it on the other Mac, or switch it off and on, then try again."
+            "Could not pair Keychron K2: timed out — make sure the device is powered on and in range. Release it on the other Mac, or switch it off and on, then try again."
         )
         XCTAssertFalse(manager.status.contains("0x00000000"))
-        XCTAssertTrue(manager.status.contains("0xE00002D6"))
+        XCTAssertFalse(manager.status.contains("0xE00002D6"))
+        XCTAssertTrue(manager.statusIsError)
     }
 
     func testRefreshEmitsNoObjectWillChangeWhenPairedDevicesAreUnchanged() {
@@ -1391,6 +1393,294 @@ final class BluetoothOperationGuardTests: XCTestCase {
         XCTAssertEqual(manager.primaryRememberedName, "MX Master 3S")
         manager.forget(addrB)
         XCTAssertNil(manager.primaryRememberedName)
+    }
+
+    func testBluetoothErrorFormatterTranslatesKnownAndUnknownCodes() {
+        let expectedTimeout = "timed out — make sure the device is powered on and in range"
+        XCTAssertEqual(BluetoothErrorFormatter.describe(ioReturnTimeout), expectedTimeout)
+        XCTAssertEqual(BluetoothErrorFormatter.describe(0x04), expectedTimeout)
+        XCTAssertEqual(BluetoothErrorFormatter.describe(BluetoothErrorFormatter.hciPageTimeout), expectedTimeout)
+        XCTAssertEqual(BluetoothErrorFormatter.describe(BluetoothErrorFormatter.hciConnectionTimeout), expectedTimeout)
+        XCTAssertEqual(BluetoothErrorFormatter.describe(kIOReturnNotResponding), expectedTimeout)
+
+        let expectedUnavailable = "Bluetooth is unavailable"
+        XCTAssertEqual(BluetoothErrorFormatter.describe(kIOReturnNotOpen), expectedUnavailable)
+        XCTAssertEqual(BluetoothErrorFormatter.describe(kIOReturnNotAttached), expectedUnavailable)
+        XCTAssertEqual(BluetoothErrorFormatter.describe(kIOReturnOffline), expectedUnavailable)
+        XCTAssertEqual(BluetoothErrorFormatter.describe(kIOReturnNoDevice), expectedUnavailable)
+
+        let expectedPermission = "Bluetooth permission denied"
+        XCTAssertEqual(BluetoothErrorFormatter.describe(kIOReturnNotPermitted), expectedPermission)
+        XCTAssertEqual(BluetoothErrorFormatter.describe(kIOReturnNotPrivileged), expectedPermission)
+
+        XCTAssertEqual(
+            BluetoothErrorFormatter.describe(ioReturnError),
+            "connection failed (0xE00002BC)"
+        )
+        XCTAssertEqual(
+            BluetoothErrorFormatter.describe(connectionAlreadyExists),
+            "connection failed (0x0000000B)"
+        )
+        XCTAssertEqual(
+            BluetoothErrorFormatter.describe(0x1234),
+            "connection failed (0x00001234)"
+        )
+    }
+
+    func testCancelOperationCancelsInFlightGrabClearsBusyWithoutErrorOrNotification() async {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let device = MockBluetoothDeviceController(address: sampleAddress, connected: false, paired: true)
+
+        let openStartedExp = expectation(description: "openConnection started")
+        var openContinuation: CheckedContinuation<IOReturn, Never>?
+        device.openHandler = { _ in
+            openStartedExp.fulfill()
+            return await withCheckedContinuation { continuation in
+                openContinuation = continuation
+            }
+        }
+
+        var statusEvents: [(String, Bool)] = []
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in device },
+            onStatusChange: { text, notify in
+                statusEvents.append((text, notify))
+            }
+        )
+
+        manager.grab(sampleAddress)
+        await fulfillment(of: [openStartedExp], timeout: 2.0)
+
+        XCTAssertEqual(manager.busy, [sampleAddress])
+        XCTAssertEqual(manager.status, "Grabbing Keychron K2…")
+        XCTAssertFalse(manager.statusIsError)
+
+        // Cancel using uppercase colon-delimited format to verify address normalization.
+        manager.cancelOperation("AA:BB:CC:DD:EE:FF")
+
+        XCTAssertTrue(manager.busy.isEmpty)
+        XCTAssertEqual(manager.status, "Cancelled Keychron K2")
+        XCTAssertFalse(manager.statusIsError)
+        XCTAssertEqual(statusEvents.count, 2)
+        XCTAssertEqual(statusEvents.last?.0, "Cancelled Keychron K2")
+        XCTAssertEqual(statusEvents.last?.1, false)
+
+        // Resuming the cancelled openConnection must not unpair, start pairing, or emit error/notification.
+        openContinuation?.resume(returning: ioReturnTimeout)
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+
+        XCTAssertEqual(device.unpairCallCount, 0)
+        XCTAssertTrue(device.pairCalls.isEmpty)
+        XCTAssertTrue(manager.busy.isEmpty)
+        XCTAssertEqual(manager.status, "Cancelled Keychron K2")
+        XCTAssertFalse(manager.statusIsError)
+        XCTAssertFalse(statusEvents.contains { $0.1 })
+    }
+
+    func testCancelOperationDuringPairingLoopAbortsImmediatelyWithoutErrorOrNotification() async {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let device = MockBluetoothDeviceController(address: sampleAddress, connected: false, paired: false)
+
+        let pairStartedExp = expectation(description: "pair started")
+        var pairContinuation: CheckedContinuation<IOReturn, Never>?
+        device.pairHandler = { _ in
+            pairStartedExp.fulfill()
+            return await withCheckedContinuation { continuation in
+                pairContinuation = continuation
+            }
+        }
+
+        var statusEvents: [(String, Bool)] = []
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in device },
+            pairRetryDelay: .seconds(5),
+            pairDeadline: 25,
+            onStatusChange: { text, notify in
+                statusEvents.append((text, notify))
+            }
+        )
+
+        manager.grab(sampleAddress)
+        await fulfillment(of: [pairStartedExp], timeout: 2.0)
+
+        XCTAssertEqual(manager.busy, [sampleAddress])
+
+        manager.cancelOperation(sampleAddress)
+
+        XCTAssertTrue(manager.busy.isEmpty)
+        XCTAssertEqual(manager.status, "Cancelled Keychron K2")
+        XCTAssertFalse(manager.statusIsError)
+
+        pairContinuation?.resume(returning: kIOReturnSuccess)
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+
+        XCTAssertEqual(device.pairCalls.count, 1)
+        XCTAssertTrue(device.openCalls.isEmpty)
+        XCTAssertTrue(manager.busy.isEmpty)
+        XCTAssertEqual(manager.status, "Cancelled Keychron K2")
+        XCTAssertFalse(manager.statusIsError)
+        XCTAssertFalse(statusEvents.contains { $0.1 })
+    }
+
+    func testCancelOperationAllowsImmediateRestartWithoutStaleTaskClobberingNewOperation() async {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        let device = MockBluetoothDeviceController(address: sampleAddress, connected: false, paired: true)
+
+        let firstStartedExp = expectation(description: "first grab openConnection started")
+        let secondStartedExp = expectation(description: "second grab openConnection started")
+        let secondFinishedExp = expectation(description: "second grab succeeded")
+        var firstContinuation: CheckedContinuation<IOReturn, Never>?
+        var secondContinuation: CheckedContinuation<IOReturn, Never>?
+
+        device.openHandler = { attempt in
+            if attempt == 1 {
+                firstStartedExp.fulfill()
+                return await withCheckedContinuation { continuation in
+                    firstContinuation = continuation
+                }
+            }
+            secondStartedExp.fulfill()
+            return await withCheckedContinuation { continuation in
+                secondContinuation = continuation
+            }
+        }
+
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in device },
+            onStatusChange: { text, notify in
+                if notify && text == "Connected Keychron K2" {
+                    secondFinishedExp.fulfill()
+                }
+            }
+        )
+
+        manager.grab(sampleAddress)
+        await fulfillment(of: [firstStartedExp], timeout: 2.0)
+
+        manager.cancelOperation(sampleAddress)
+        XCTAssertTrue(manager.busy.isEmpty)
+
+        // Immediately start a second grab on the same address before the first task unwinds.
+        manager.grab(sampleAddress)
+        await fulfillment(of: [secondStartedExp], timeout: 2.0)
+        XCTAssertEqual(manager.busy, [sampleAddress])
+
+        // Let the cancelled first task finish unwinding; it must not clear busy or clobber the second task.
+        firstContinuation?.resume(returning: ioReturnTimeout)
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+
+        XCTAssertEqual(manager.busy, [sampleAddress])
+        XCTAssertEqual(manager.status, "Grabbing Keychron K2…")
+        XCTAssertFalse(manager.statusIsError)
+
+        // Complete the second task cleanly.
+        device.connected = true
+        secondContinuation?.resume(returning: kIOReturnSuccess)
+        await fulfillment(of: [secondFinishedExp], timeout: 2.0)
+
+        XCTAssertTrue(manager.busy.isEmpty)
+        XCTAssertEqual(manager.status, "Connected Keychron K2")
+        XCTAssertFalse(manager.statusIsError)
+        XCTAssertEqual(device.unpairCallCount, 0)
+    }
+
+    func testCancelOperationIsNoOpWhenAddressIsNotBusy() {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: true)
+        var statusEvents: [(String, Bool)] = []
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in nil },
+            onStatusChange: { text, notify in
+                statusEvents.append((text, notify))
+            }
+        )
+
+        manager.cancelOperation(sampleAddress)
+
+        XCTAssertTrue(manager.busy.isEmpty)
+        XCTAssertTrue(manager.status.isEmpty)
+        XCTAssertFalse(manager.statusIsError)
+        XCTAssertTrue(statusEvents.isEmpty)
+    }
+
+    func testStatusIsErrorLifecycleAndClearStatus() async {
+        let power = MockBluetoothPowerChecker(isBluetoothPoweredOn: false)
+        let device = MockBluetoothDeviceController(address: sampleAddress, connected: false, paired: true)
+
+        var pendingNotifyExp: XCTestExpectation?
+        let manager = BluetoothManager(
+            powerChecker: power,
+            deviceProvider: { _ in device },
+            onStatusChange: { _, notify in
+                if notify {
+                    pendingNotifyExp?.fulfill()
+                }
+            }
+        )
+
+        // Initial state is non-error and empty.
+        XCTAssertTrue(manager.status.isEmpty)
+        XCTAssertFalse(manager.statusIsError)
+
+        // Preflight Bluetooth-off failure sets statusIsError = true.
+        manager.connect(sampleAddress)
+        XCTAssertEqual(manager.status, BluetoothOperationGuard.radioOffBeforeActionMessage)
+        XCTAssertTrue(manager.statusIsError)
+
+        // clearStatus resets both status and statusIsError.
+        manager.clearStatus()
+        XCTAssertTrue(manager.status.isEmpty)
+        XCTAssertFalse(manager.statusIsError)
+
+        // Calling clearStatus when already empty emits no spurious objectWillChange.
+        var changeCount = 0
+        let cancellable = manager.objectWillChange.sink {
+            changeCount += 1
+        }
+        defer { cancellable.cancel() }
+        manager.clearStatus()
+        XCTAssertEqual(changeCount, 0)
+
+        // Operation error sets statusIsError = true with plain-English message.
+        power.isBluetoothPoweredOn = true
+        device.openHandler = { _ in ioReturnTimeout }
+        let failExp = expectation(description: "connect fails with timeout")
+        pendingNotifyExp = failExp
+        manager.connect(sampleAddress)
+        await fulfillment(of: [failExp], timeout: 2.0)
+
+        XCTAssertEqual(
+            manager.status,
+            "Could not connect Keychron K2: timed out — make sure the device is powered on and in range"
+        )
+        XCTAssertTrue(manager.statusIsError)
+
+        // Subsequent successful operation resets statusIsError = false.
+        device.openHandler = { _ in
+            device.connected = true
+            return kIOReturnSuccess
+        }
+        let successExp = expectation(description: "connect succeeds")
+        pendingNotifyExp = successExp
+        manager.connect(sampleAddress)
+        await fulfillment(of: [successExp], timeout: 2.0)
+
+        XCTAssertEqual(manager.status, "Connected Keychron K2")
+        XCTAssertFalse(manager.statusIsError)
+
+        // clearStatus clears non-error status as well.
+        manager.clearStatus()
+        XCTAssertTrue(manager.status.isEmpty)
+        XCTAssertFalse(manager.statusIsError)
     }
 }
 

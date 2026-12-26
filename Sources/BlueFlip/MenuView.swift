@@ -25,8 +25,7 @@ struct MenuView: View {
             Divider()
 
             if !bt.status.isEmpty {
-                Text(bt.status).font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                statusLine
             }
 
             VStack(alignment: .leading, spacing: 4) {
@@ -128,6 +127,49 @@ struct MenuView: View {
         .onAppear {
             bt.refresh()
             loginItem.refresh(status: SMAppService.mainApp.status)
+        }
+    }
+
+    @ViewBuilder
+    private var statusLine: some View {
+        if bt.statusIsError {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                Text(bt.status)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                Button("Dismiss") {
+                    bt.clearStatus()
+                }
+                .font(.caption)
+                .buttonStyle(.link)
+                .help("Dismiss error")
+                .accessibilityLabel("Dismiss error")
+            }
+        } else {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(bt.status)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                if bt.busy.isEmpty {
+                    Button {
+                        bt.clearStatus()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Dismiss status")
+                    .accessibilityLabel("Dismiss status")
+                }
+            }
         }
     }
 
@@ -349,7 +391,26 @@ struct MenuView: View {
                 }
             }
             Spacer()
-            if busy || probing { ProgressView().controlSize(.small) }
+            if busy {
+                HStack(spacing: 4) {
+                    ProgressView().controlSize(.small)
+                    Button {
+                        bt.cancelOperation(d.address)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 16, height: 16)
+                            .background(Color.secondary.opacity(0.14), in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Cancel operation")
+                    .accessibilityLabel("Cancel operation for \(d.name)")
+                }
+            } else if probing {
+                ProgressView().controlSize(.small)
+            }
             if d.isSwitchable {
                 Button("Grab") { bt.grab(d.address) }
                     .disabled(radioOff || busy || d.isConnected)

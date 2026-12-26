@@ -82,6 +82,37 @@ enum BluetoothOperationGuard {
     }
 }
 
+/// Pure helper mapping IOKit and Bluetooth HCI `IOReturn` codes into plain-English descriptions.
+enum BluetoothErrorFormatter {
+    static let hciPageTimeout: IOReturn = IOReturn(kBluetoothHCIErrorPageTimeout)
+    static let hciConnectionTimeout: IOReturn = IOReturn(kBluetoothHCIErrorConnectionTimeout)
+    static let hciAuthenticationFailure: IOReturn = IOReturn(kBluetoothHCIErrorAuthenticationFailure)
+    static let hciPairingNotAllowed: IOReturn = IOReturn(kBluetoothHCIErrorPairingNotAllowed)
+
+    static func describe(_ code: IOReturn) -> String {
+        switch code {
+        case ioReturnTimeout, hciPageTimeout, hciConnectionTimeout, kIOReturnNotResponding:
+            return "timed out — make sure the device is powered on and in range"
+        case kIOReturnNotOpen, kIOReturnNotAttached, kIOReturnOffline, kIOReturnNoDevice:
+            return "Bluetooth is unavailable"
+        case kIOReturnNotPermitted, kIOReturnNotPrivileged:
+            return "Bluetooth permission denied"
+        case hciAuthenticationFailure, hciPairingNotAllowed:
+            return "pairing was rejected — put the device in pairing mode and try again"
+        case kIOReturnAborted:
+            return "operation was interrupted"
+        case kIOReturnBusy:
+            return "Bluetooth is busy — try again in a moment"
+        default:
+            return "connection failed (\(hex(code)))"
+        }
+    }
+
+    static func hex(_ code: IOReturn) -> String {
+        String(format: "0x%08X", UInt32(bitPattern: code))
+    }
+}
+
 /// Minimal device control surface so BluetoothManager actions can be unit tested without hardware.
 @MainActor
 protocol BluetoothDeviceControlling: AnyObject {
@@ -143,12 +174,17 @@ final class BluetoothManager: NSObject, ObservableObject {
     @Published private(set) var wakeProbing: Set<String> = []
     @Published private(set) var busy: Set<String> = []
     @Published private(set) var status: String = ""
+    @Published private(set) var statusIsError: Bool = false
     @Published private(set) var bluetoothAccessState: BluetoothAccessState
 
     private var timer: Timer?
     private var connectNote: IOBluetoothUserNotification?
     private(set) var disconnectNotificationAddresses: Set<String> = []
     private var disconnectNotifications: [String: IOBluetoothUserNotification] = [:]
+    private var operationTasks: [String: Task<Void, Never>] = [:]
+    private var operationGenerations: [String: UInt64] = [:]
+    private var operationNames: [String: String] = [:]
+    private var nextOperationGeneration: UInt64 = 0
     private let wakeObserver = WakeObserver()
     private let wakeAutoConnector: WakeAutoConnector
     private let isMacActiveOverride: (@MainActor () -> Bool)?
@@ -623,9 +659,11 @@ final class BluetoothManager: NSObject, ObservableObject {
 
     func connect(_ address: String) {
         run(address, "Connecting") { [self] device in
+            try Task.checkCancellation()
             let r = await device.openConnection(timeout: 10)
+            try Task.checkCancellation()
             guard r == kIOReturnSuccess || device.isConnected() else {
-                throw BTError("Could not connect (\(hex(r)))")
+                throw BTError("Could not connect \(name(device)): \(BluetoothErrorFormatter.describe(r))")
             }
             return "Connected \(name(device))"
         }
@@ -633,8 +671,12 @@ final class BluetoothManager: NSObject, ObservableObject {
 
     func disconnect(_ address: String) {
         run(address, "Disconnecting") { [self] device in
+            try Task.checkCancellation()
             let r = device.closeConnection()
-            if r != kIOReturnSuccess { throw BTError("Could not disconnect (\(hex(r)))") }
+            try Task.checkCancellation()
+            if r != kIOReturnSuccess {
+                throw BTError("Could not disconnect \(name(device)): \(BluetoothErrorFormatter.describe(r))")
+            }
             return "Disconnected \(name(device))"
         }
     }
@@ -642,17 +684,20 @@ final class BluetoothManager: NSObject, ObservableObject {
     /// Disconnect and unpair so another Mac can pair the device.
     func release(_ address: String) {
         run(address, "Releasing") { [self] device in
+            try Task.checkCancellation()
             guard device.isPaired() else {
                 return "\(name(device)) is already unpaired"
             }
             if device.isConnected() {
                 _ = device.closeConnection()
-                await waitForDisconnect(device)
+                try await waitForDisconnect(device)
             }
+            try Task.checkCancellation()
             try device.unpair()
             if postReleaseDelay > .zero {
-                try? await Task.sleep(for: postReleaseDelay)
+                try await Task.sleep(for: postReleaseDelay)
             }
+            try Task.checkCancellation()
             guard !device.isPaired() else {
                 throw BTError("Could not unpair \(name(device)). Remove it in System Settings → Bluetooth, then try again.")
             }
@@ -660,11 +705,12 @@ final class BluetoothManager: NSObject, ObservableObject {
         }
     }
 
-    private func waitForDisconnect(_ device: any BluetoothDeviceControlling) async {
+    private func waitForDisconnect(_ device: any BluetoothDeviceControlling) async throws {
         for _ in 0..<Self.disconnectPollAttempts {
+            try Task.checkCancellation()
             guard device.isConnected() else { return }
             if disconnectPollDelay > .zero {
-                try? await Task.sleep(for: disconnectPollDelay)
+                try await Task.sleep(for: disconnectPollDelay)
             } else {
                 await Task.yield()
             }
@@ -674,10 +720,13 @@ final class BluetoothManager: NSObject, ObservableObject {
     /// Take the device over on this Mac: reconnect if the bond is still valid, otherwise (re)pair.
     func grab(_ address: String) {
         run(address, "Grabbing") { [self] device in
+            try Task.checkCancellation()
             if device.isConnected() { return "\(name(device)) is already connected" }
 
             if device.isPaired() {
-                if await device.openConnection(timeout: 6) == kIOReturnSuccess || device.isConnected() {
+                let openResult = await device.openConnection(timeout: 6)
+                try Task.checkCancellation()
+                if openResult == kIOReturnSuccess || device.isConnected() {
                     return "Connected \(name(device))"
                 }
                 // Re-check Bluetooth power before destroying an existing bond.
@@ -686,39 +735,76 @@ final class BluetoothManager: NSObject, ObservableObject {
                 ) else {
                     throw BTError(BluetoothOperationGuard.radioOffMidAttemptMessage)
                 }
+                try Task.checkCancellation()
                 // Bond is probably stale (another Mac paired it since). Start over.
                 try device.unpair()
-                try? await Task.sleep(for: postUnpairDelay)
+                if postUnpairDelay > .zero {
+                    try await Task.sleep(for: postUnpairDelay)
+                }
             }
 
             let deadline = Date().addingTimeInterval(pairDeadline)
             var last: IOReturn = ioReturnTimeout
             while Date() < deadline {
+                try Task.checkCancellation()
                 guard isBluetoothPoweredOn else {
                     throw BTError(BluetoothOperationGuard.radioOffMidAttemptMessage)
                 }
                 last = await device.pair(timeout: 12)
+                try Task.checkCancellation()
                 if last == kIOReturnSuccess {
                     let connectResult = await device.openConnection(timeout: 8)
+                    try Task.checkCancellation()
                     if connectResult == kIOReturnSuccess || device.isConnected() {
                         return "Grabbed \(name(device))"
                     }
                     last = connectResult
                 }
-                try? await Task.sleep(for: pairRetryDelay)
+                if pairRetryDelay > .zero {
+                    try await Task.sleep(for: pairRetryDelay)
+                } else {
+                    await Task.yield()
+                }
             }
-            throw BTError("Could not pair \(name(device)) (\(hex(last))). Release it on the other Mac, or switch it off and on, then try again.")
+            try Task.checkCancellation()
+            throw BTError("Could not pair \(name(device)): \(BluetoothErrorFormatter.describe(last)). Release it on the other Mac, or switch it off and on, then try again.")
         }
+    }
+
+    /// Cancel an in-progress connect/disconnect/grab/release operation for the given device address.
+    func cancelOperation(_ address: String) {
+        let addr = canonicalAddress(address)
+        guard let task = operationTasks.removeValue(forKey: addr) else { return }
+        operationGenerations.removeValue(forKey: addr)
+        let displayName = operationNames.removeValue(forKey: addr)
+            ?? info(for: addr)?.name
+            ?? remembered.first(where: { canonicalAddress($0.address) == addr })?.name
+            ?? addr
+        busy.remove(addr)
+        task.cancel()
+        setStatus("Cancelled \(displayName)", notify: false, isError: false)
+    }
+
+    func clearStatus() {
+        guard !status.isEmpty || statusIsError else { return }
+        status = ""
+        statusIsError = false
     }
 
     /// Hotkey targets: the first remembered device.
     func grabPrimary() {
-        guard let d = remembered.first else { setStatus("No remembered device to grab", notify: true); return }
+        guard let d = remembered.first else {
+            setStatus("No remembered device to grab", notify: true, isError: true)
+            return
+        }
         grab(d.address)
     }
 
     func releasePrimary() {
-        guard let d = remembered.first else { setStatus("No remembered device to release", notify: true); return }
+        guard let d = remembered.first else {
+            setStatus("No remembered device to release", notify: true, isError: true)
+            return
+        }
         release(d.address)
     }
 
@@ -729,24 +815,45 @@ final class BluetoothManager: NSObject, ObservableObject {
         let addr = canonicalAddress(address)
         guard !busy.contains(addr) else { return }
         if let errorMessage = BluetoothOperationGuard.preflightError(isBluetoothPoweredOn: isBluetoothPoweredOn) {
-            setStatus(errorMessage, notify: true)
+            setStatus(errorMessage, notify: true, isError: true)
             return
         }
         wakeAutoConnector.cancel(address: addr)
         wakeProbing.remove(addr)
         guard let device = deviceProvider(addr) else {
-            setStatus("Unknown device \(addr)", notify: true); return
+            setStatus("Unknown device \(addr)", notify: true, isError: true)
+            return
         }
+        let deviceName = name(device)
+        nextOperationGeneration &+= 1
+        let generation = nextOperationGeneration
+        operationGenerations[addr] = generation
+        operationNames[addr] = deviceName
         busy.insert(addr)
-        setStatus("\(verb) \(name(device))…", notify: false)
-        Task { @MainActor in
+        setStatus("\(verb) \(deviceName)…", notify: false, isError: false)
+        let task = Task { @MainActor in
             defer {
-                busy.remove(addr)
+                if operationGenerations[addr] == generation {
+                    operationTasks.removeValue(forKey: addr)
+                    operationGenerations.removeValue(forKey: addr)
+                    operationNames.removeValue(forKey: addr)
+                    busy.remove(addr)
+                }
                 if liveHardwareEnabled { refresh() }
             }
-            do { setStatus(try await work(device), notify: true) }
-            catch { setStatus("\(error)", notify: true) }
+            do {
+                try Task.checkCancellation()
+                let message = try await work(device)
+                guard !Task.isCancelled, operationGenerations[addr] == generation else { return }
+                setStatus(message, notify: true, isError: false)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, operationGenerations[addr] == generation else { return }
+                setStatus("\(error)", notify: true, isError: true)
+            }
         }
+        operationTasks[addr] = task
     }
 
     private func name(_ device: any BluetoothDeviceControlling) -> String {
@@ -761,10 +868,9 @@ final class BluetoothManager: NSObject, ObservableObject {
         return "device"
     }
 
-    private func hex(_ r: IOReturn) -> String { String(format: "0x%08X", UInt32(bitPattern: r)) }
-
-    private func setStatus(_ text: String, notify: Bool) {
+    private func setStatus(_ text: String, notify: Bool, isError: Bool = false) {
         status = text
+        statusIsError = isError
         onStatusChange?(text, notify)
         guard liveHardwareEnabled, notify, Bundle.main.bundleIdentifier != nil else { return }
         let content = UNMutableNotificationContent()
