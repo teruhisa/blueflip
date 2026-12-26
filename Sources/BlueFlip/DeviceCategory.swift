@@ -260,48 +260,98 @@ struct DeviceCategoryGroup: Identifiable, Equatable {
 
 /// Pure merger & grouper that unifies paired and remembered devices into non-empty category sections.
 enum DeviceCategoryGrouper {
+    static func canonicalAddress(_ raw: String) -> String {
+        normalizeAddress(raw) ?? raw.lowercased()
+    }
+
+    static func deduplicatePaired(_ paired: [DeviceInfo]) -> [DeviceInfo] {
+        var order: [String] = []
+        order.reserveCapacity(paired.count)
+        var byAddress: [String: DeviceInfo] = [:]
+        byAddress.reserveCapacity(paired.count)
+
+        for device in paired {
+            let key = canonicalAddress(device.address)
+            if let existing = byAddress[key] {
+                byAddress[key] = preferredPairedDevice(existing, device)
+            } else {
+                order.append(key)
+                byAddress[key] = device
+            }
+        }
+
+        return order.compactMap { byAddress[$0] }
+    }
+
+    static func deduplicateRemembered(_ remembered: [RememberedDevice]) -> [RememberedDevice] {
+        var order: [String] = []
+        order.reserveCapacity(remembered.count)
+        var byAddress: [String: RememberedDevice] = [:]
+        byAddress.reserveCapacity(remembered.count)
+
+        for item in remembered {
+            let key = canonicalAddress(item.address)
+            if let existing = byAddress[key] {
+                byAddress[key] = preferredRememberedDevice(existing, item)
+            } else {
+                order.append(key)
+                byAddress[key] = item
+            }
+        }
+
+        return order.compactMap { byAddress[$0] }
+    }
+
     static func mergeAndGroup(
         paired: [DeviceInfo],
         remembered: [RememberedDevice],
         hiddenAddresses: Set<String>
     ) -> [DeviceCategoryGroup] {
-        let pairedByAddress = Dictionary(uniqueKeysWithValues: paired.map { ($0.address, $0) })
-        let rememberedSet = Set(remembered.map(\.address))
-        let primaryAddress = remembered.first?.address
+        let uniquePaired = deduplicatePaired(paired)
+        let uniqueRemembered = deduplicateRemembered(remembered)
+        let pairedByAddress = Dictionary(
+            uniquePaired.map { (canonicalAddress($0.address), $0) },
+            uniquingKeysWith: preferredPairedDevice
+        )
+        let rememberedSet = Set(uniqueRemembered.map { canonicalAddress($0.address) })
+        let hiddenSet = Set(hiddenAddresses.map(canonicalAddress))
+        let primaryAddress = uniqueRemembered.first.map { canonicalAddress($0.address) }
 
         var merged: [ManagedDevice] = []
-        merged.reserveCapacity(paired.count + remembered.count)
+        merged.reserveCapacity(uniquePaired.count + uniqueRemembered.count)
 
-        for device in paired {
-            let isSwitchable = rememberedSet.contains(device.address)
-            if !isSwitchable && hiddenAddresses.contains(device.address) {
+        for device in uniquePaired {
+            let address = canonicalAddress(device.address)
+            let isSwitchable = rememberedSet.contains(address)
+            if !isSwitchable && hiddenSet.contains(address) {
                 continue
             }
             merged.append(ManagedDevice(
-                address: device.address,
+                address: address,
                 name: device.name,
                 isPaired: true,
                 isConnected: device.isConnected,
                 isSwitchable: isSwitchable,
-                isPrimarySwitchable: device.address == primaryAddress,
+                isPrimarySwitchable: address == primaryAddress,
                 category: device.category,
                 symbolName: device.symbolName
             ))
         }
 
         // Include starred switchable devices even when currently unpaired from this Mac.
-        for item in remembered where pairedByAddress[item.address] == nil {
+        for item in uniqueRemembered where pairedByAddress[canonicalAddress(item.address)] == nil {
+            let address = canonicalAddress(item.address)
             let fallback = DeviceCategoryClassifier.classify(BluetoothDeviceDescriptor(
                 name: item.name,
                 deviceClassMajor: UInt32(kBluetoothDeviceClassMajorUnclassified)
             ))
             merged.append(ManagedDevice(
-                address: item.address,
+                address: address,
                 name: item.name,
                 isPaired: false,
                 isConnected: false,
                 isSwitchable: true,
-                isPrimarySwitchable: item.address == primaryAddress,
+                isPrimarySwitchable: address == primaryAddress,
                 category: item.category ?? fallback.category,
                 symbolName: item.symbolName ?? fallback.symbolName
             ))
@@ -325,5 +375,45 @@ enum DeviceCategoryGrouper {
             }
             return DeviceCategoryGroup(category: category, devices: sorted)
         }
+    }
+
+    private static func preferredPairedDevice(_ existing: DeviceInfo, _ candidate: DeviceInfo) -> DeviceInfo {
+        if existing.isConnected != candidate.isConnected {
+            return existing.isConnected ? existing : candidate
+        }
+        let existingScore = nameQualityScore(existing.name, address: existing.address)
+        let candidateScore = nameQualityScore(candidate.name, address: candidate.address)
+        if candidateScore > existingScore {
+            return candidate
+        }
+        return existing
+    }
+
+    private static func preferredRememberedDevice(
+        _ existing: RememberedDevice,
+        _ candidate: RememberedDevice
+    ) -> RememberedDevice {
+        let existingScore = nameQualityScore(existing.name, address: existing.address)
+        let candidateScore = nameQualityScore(candidate.name, address: candidate.address)
+        if candidateScore != existingScore {
+            return candidateScore > existingScore ? candidate : existing
+        }
+        let existingHasMetadata = existing.category != nil && existing.symbolName != nil
+        let candidateHasMetadata = candidate.category != nil && candidate.symbolName != nil
+        if candidateHasMetadata && !existingHasMetadata {
+            return candidate
+        }
+        return existing
+    }
+
+    private static func nameQualityScore(_ name: String, address: String) -> Int {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return 0
+        }
+        if canonicalAddress(trimmed) == canonicalAddress(address) {
+            return 1
+        }
+        return 2
     }
 }

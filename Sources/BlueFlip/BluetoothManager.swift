@@ -57,17 +57,23 @@ final class BluetoothManager: NSObject, ObservableObject {
 
     func refresh() {
         let devices = (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice]) ?? []
-        paired = devices.compactMap { d in
+        let mapped: [DeviceInfo] = devices.compactMap { d in
             guard let addr = d.addressString else { return nil }
+            let normalizedAddress = normalizeAddress(addr) ?? addr.lowercased()
+            guard !normalizedAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return nil
+            }
             let classification = DeviceCategoryClassifier.classify(BluetoothDeviceDescriptor(device: d))
             return DeviceInfo(
-                address: addr.lowercased(),
-                name: d.name ?? addr,
+                address: normalizedAddress,
+                name: d.name ?? normalizedAddress,
                 isConnected: d.isConnected(),
                 category: classification.category,
                 symbolName: classification.symbolName
             )
-        }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        }
+        paired = DeviceCategoryGrouper.deduplicatePaired(mapped)
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
 
         // Keep remembered names and classification metadata fresh while paired.
         var changed = false

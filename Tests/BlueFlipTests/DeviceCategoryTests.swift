@@ -272,4 +272,133 @@ final class DeviceCategoryTests: XCTestCase {
         XCTAssertEqual(audioGroup.connectedCount, 1)
         XCTAssertEqual(audioGroup.devices.map(\.name), ["Studio Headphones"])
     }
+
+    func testMergeAndGroupDeduplicatesPairedDevicesPreferringConnectedEntry() {
+        let paired: [DeviceInfo] = [
+            // Disconnected entry appears before connected duplicate
+            DeviceInfo(address: "aa-bb-cc-dd-ee-01", name: "Stale Trackpad", isConnected: false, category: .other, symbolName: "dot.radiowaves.left.and.right"),
+            DeviceInfo(address: "aa-bb-cc-dd-ee-01", name: "Magic Trackpad", isConnected: true, category: .input, symbolName: "rectangle.and.hand.point.up.left"),
+            // Connected entry appears before disconnected duplicate
+            DeviceInfo(address: "aa-bb-cc-dd-ee-02", name: "AirPods Pro", isConnected: true, category: .audio, symbolName: "headphones"),
+            DeviceInfo(address: "aa-bb-cc-dd-ee-02", name: "AirPods Pro (Old)", isConnected: false, category: .audio, symbolName: "headphones"),
+            // Same MAC with different formatting (uppercase colons vs lowercase dashes)
+            DeviceInfo(address: "AA:BB:CC:DD:EE:03", name: "MX Master 3S", isConnected: false, category: .input, symbolName: "computermouse"),
+            DeviceInfo(address: "aa-bb-cc-dd-ee-03", name: "MX Master 3S", isConnected: true, category: .input, symbolName: "computermouse"),
+        ]
+
+        let groups = DeviceCategoryGrouper.mergeAndGroup(
+            paired: paired,
+            remembered: [],
+            hiddenAddresses: []
+        )
+
+        let allDevices = groups.flatMap(\.devices)
+        XCTAssertEqual(allDevices.count, 3)
+        XCTAssertEqual(Set(allDevices.map(\.id)).count, 3)
+
+        let byAddress = Dictionary(uniqueKeysWithValues: allDevices.map { ($0.address, $0) })
+        XCTAssertEqual(byAddress["aa-bb-cc-dd-ee-01"]?.isConnected, true)
+        XCTAssertEqual(byAddress["aa-bb-cc-dd-ee-01"]?.name, "Magic Trackpad")
+        XCTAssertEqual(byAddress["aa-bb-cc-dd-ee-01"]?.category, .input)
+
+        XCTAssertEqual(byAddress["aa-bb-cc-dd-ee-02"]?.isConnected, true)
+        XCTAssertEqual(byAddress["aa-bb-cc-dd-ee-02"]?.name, "AirPods Pro")
+
+        XCTAssertEqual(byAddress["aa-bb-cc-dd-ee-03"]?.isConnected, true)
+        XCTAssertEqual(byAddress["aa-bb-cc-dd-ee-03"]?.name, "MX Master 3S")
+    }
+
+    func testMergeAndGroupDeduplicatesPairedDevicesPreferringMeaningfulNameWhenConnectionStateMatches() {
+        let paired: [DeviceInfo] = [
+            // Both disconnected: meaningful name beats raw MAC fallback
+            DeviceInfo(address: "aa-bb-cc-dd-ee-10", name: "aa-bb-cc-dd-ee-10", isConnected: false, category: .other, symbolName: "dot.radiowaves.left.and.right"),
+            DeviceInfo(address: "aa-bb-cc-dd-ee-10", name: "Keychron Q1", isConnected: false, category: .input, symbolName: "keyboard"),
+            // Both connected: meaningful name beats empty/whitespace and colon-formatted MAC fallback
+            DeviceInfo(address: "aa-bb-cc-dd-ee-11", name: "   ", isConnected: true, category: .other, symbolName: "dot.radiowaves.left.and.right"),
+            DeviceInfo(address: "aa-bb-cc-dd-ee-11", name: "AA:BB:CC:DD:EE:11", isConnected: true, category: .other, symbolName: "dot.radiowaves.left.and.right"),
+            DeviceInfo(address: "aa-bb-cc-dd-ee-11", name: "Studio Headphones", isConnected: true, category: .audio, symbolName: "headphones"),
+            // Meaningful name first should not be overwritten by raw address fallback
+            DeviceInfo(address: "aa-bb-cc-dd-ee-12", name: "Magic Mouse", isConnected: false, category: .input, symbolName: "computermouse"),
+            DeviceInfo(address: "aa-bb-cc-dd-ee-12", name: "aa-bb-cc-dd-ee-12", isConnected: false, category: .other, symbolName: "dot.radiowaves.left.and.right"),
+            // Raw MAC fallback beats empty name when no human-readable name exists
+            DeviceInfo(address: "aa-bb-cc-dd-ee-13", name: "", isConnected: false, category: .other, symbolName: "dot.radiowaves.left.and.right"),
+            DeviceInfo(address: "aa-bb-cc-dd-ee-13", name: "aa-bb-cc-dd-ee-13", isConnected: false, category: .other, symbolName: "dot.radiowaves.left.and.right"),
+        ]
+
+        let groups = DeviceCategoryGrouper.mergeAndGroup(
+            paired: paired,
+            remembered: [],
+            hiddenAddresses: []
+        )
+
+        let allDevices = groups.flatMap(\.devices)
+        XCTAssertEqual(allDevices.count, 4)
+        let byAddress = Dictionary(uniqueKeysWithValues: allDevices.map { ($0.address, $0) })
+
+        XCTAssertEqual(byAddress["aa-bb-cc-dd-ee-10"]?.name, "Keychron Q1")
+        XCTAssertEqual(byAddress["aa-bb-cc-dd-ee-10"]?.category, .input)
+        XCTAssertEqual(byAddress["aa-bb-cc-dd-ee-11"]?.name, "Studio Headphones")
+        XCTAssertEqual(byAddress["aa-bb-cc-dd-ee-11"]?.category, .audio)
+        XCTAssertEqual(byAddress["aa-bb-cc-dd-ee-12"]?.name, "Magic Mouse")
+        XCTAssertEqual(byAddress["aa-bb-cc-dd-ee-13"]?.name, "aa-bb-cc-dd-ee-13")
+    }
+
+    func testMergeAndGroupDeduplicatesRememberedDevicesAndPreservesPrimary() {
+        let paired: [DeviceInfo] = [
+            DeviceInfo(address: "aa-bb-cc-dd-ee-20", name: "AirPods Pro", isConnected: true, category: .audio, symbolName: "headphones"),
+        ]
+
+        let remembered: [RememberedDevice] = [
+            // Primary unpaired device duplicated with raw MAC first, then real name + metadata
+            RememberedDevice(address: "aa-bb-cc-dd-ee-21", name: "aa-bb-cc-dd-ee-21", category: nil, symbolName: nil),
+            // Paired device also duplicated in remembered with mixed MAC formatting
+            RememberedDevice(address: "aa-bb-cc-dd-ee-20", name: "AirPods Pro", category: .audio, symbolName: "headphones"),
+            RememberedDevice(address: "AA:BB:CC:DD:EE:20", name: "AirPods Pro", category: nil, symbolName: nil),
+            RememberedDevice(address: "AA:BB:CC:DD:EE:21", name: "Magic Keyboard", category: .input, symbolName: "keyboard"),
+            // Unpaired device duplicated with nil metadata first, then populated metadata
+            RememberedDevice(address: "aa-bb-cc-dd-ee-22", name: "Desk Speaker", category: nil, symbolName: nil),
+            RememberedDevice(address: "aa-bb-cc-dd-ee-22", name: "Desk Speaker", category: .audio, symbolName: "speaker.wave.2"),
+        ]
+
+        let groups = DeviceCategoryGrouper.mergeAndGroup(
+            paired: paired,
+            remembered: remembered,
+            hiddenAddresses: []
+        )
+
+        let allDevices = groups.flatMap(\.devices)
+        XCTAssertEqual(allDevices.count, 3)
+        XCTAssertEqual(Set(allDevices.map(\.id)).count, 3)
+
+        let byAddress = Dictionary(uniqueKeysWithValues: allDevices.map { ($0.address, $0) })
+        XCTAssertEqual(byAddress["aa-bb-cc-dd-ee-21"]?.name, "Magic Keyboard")
+        XCTAssertEqual(byAddress["aa-bb-cc-dd-ee-21"]?.isPaired, false)
+        XCTAssertEqual(byAddress["aa-bb-cc-dd-ee-21"]?.isSwitchable, true)
+        XCTAssertEqual(byAddress["aa-bb-cc-dd-ee-21"]?.isPrimarySwitchable, true)
+        XCTAssertEqual(byAddress["aa-bb-cc-dd-ee-21"]?.category, .input)
+        XCTAssertEqual(byAddress["aa-bb-cc-dd-ee-21"]?.symbolName, "keyboard")
+
+        XCTAssertEqual(byAddress["aa-bb-cc-dd-ee-20"]?.isPaired, true)
+        XCTAssertEqual(byAddress["aa-bb-cc-dd-ee-20"]?.isSwitchable, true)
+        XCTAssertEqual(byAddress["aa-bb-cc-dd-ee-20"]?.isPrimarySwitchable, false)
+
+        XCTAssertEqual(byAddress["aa-bb-cc-dd-ee-22"]?.category, .audio)
+        XCTAssertEqual(byAddress["aa-bb-cc-dd-ee-22"]?.symbolName, "speaker.wave.2")
+    }
+
+    func testDeduplicatePairedPrefersConnectedAndMeaningfulName() {
+        let input: [DeviceInfo] = [
+            DeviceInfo(address: "aa-bb-cc-dd-ee-30", name: "aa-bb-cc-dd-ee-30", isConnected: false, category: .other, symbolName: "dot.radiowaves.left.and.right"),
+            DeviceInfo(address: "AA:BB:CC:DD:EE:30", name: "Magic Trackpad", isConnected: false, category: .input, symbolName: "rectangle.and.hand.point.up.left"),
+            DeviceInfo(address: "aa-bb-cc-dd-ee-31", name: "AirPods", isConnected: false, category: .audio, symbolName: "headphones"),
+            DeviceInfo(address: "aa-bb-cc-dd-ee-31", name: "AirPods", isConnected: true, category: .audio, symbolName: "headphones"),
+        ]
+
+        let deduped = DeviceCategoryGrouper.deduplicatePaired(input)
+        XCTAssertEqual(deduped.count, 2)
+        XCTAssertEqual(deduped[0].name, "Magic Trackpad")
+        XCTAssertEqual(deduped[0].isConnected, false)
+        XCTAssertEqual(deduped[1].name, "AirPods")
+        XCTAssertEqual(deduped[1].isConnected, true)
+    }
 }
